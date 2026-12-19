@@ -151,6 +151,7 @@ max_rows = 2
 max_columns = 3
 # "rows": fill a column top to bottom, then start the next (1 2 | 3 4 | 5 6)
 # "columns": fill the first row left to right, then the next row (1 4 | 2 5 | 3 6)
+# "snake": like "columns", but every second row runs back right to left (1 6 | 2 5 | 3 4)
 fill = "rows"
 # "left-to-right": the first window is on the left; "right-to-left": on the right, columns are added to the left
 direction = "left-to-right"

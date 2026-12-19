@@ -6,6 +6,7 @@
 //! ```text
 //! rows:    [1/2] [3/4] [5/6] [7/8] ...   a column fills up before the next one starts
 //! columns: [1/4] [2/5] [3/6] [7/8] ...   one row across all columns, then the next row
+//! snake:   [1/6] [2/5] [3/4] [7/8] ...   every second row runs right to left
 //! ```
 //!
 //! `direction` mirrors the columns on screen: right-to-left puts the first window on the right and adds further
@@ -82,6 +83,18 @@ impl GridShape {
                     (self.max_columns + overflow / self.max_rows, overflow % self.max_rows)
                 }
             }
+            GridFill::Snake => {
+                let screen = self.max_columns * self.max_rows;
+                if index < screen {
+                    let row = index / self.max_columns;
+                    let k = index % self.max_columns;
+                    let column = if row % 2 == 0 { k } else { self.max_columns - 1 - k };
+                    (column, row)
+                } else {
+                    let overflow = index - screen;
+                    (self.max_columns + overflow / self.max_rows, overflow % self.max_rows)
+                }
+            }
         }
     }
 
@@ -91,6 +104,10 @@ impl GridShape {
             GridFill::Rows => (0, column, row),
             GridFill::Columns if column < self.max_columns => (0, row, column),
             GridFill::Columns => (1, column, row),
+            GridFill::Snake if column < self.max_columns => {
+                (0, row, if row % 2 == 0 { column } else { self.max_columns - 1 - column })
+            }
+            GridFill::Snake => (1, column, row),
         }
     }
 
@@ -338,7 +355,15 @@ pub fn arrange_grid(
     }
 
     if let Some(focused) = focused {
-        if focused_window_id(socket) != Some(focused) {
+        // While arranging, the new window briefly had a column of its own further right, and niri scrolled the
+        // view to show it. When every column now fits on screen, scroll back to the first column: focusing it
+        // brings the view to the left edge, and focusing the window again no longer scrolls since it is visible.
+        // Only on the focused workspace, focusing a window elsewhere would switch workspaces.
+        let focused_column = target.iter().position(|column| column.contains(&focused));
+        if target.len() <= shape.max_columns && focused_column.is_some_and(|column| column > 0) {
+            send_action(socket, Action::FocusWindow { id: target[0][0] });
+            send_action(socket, Action::FocusWindow { id: focused });
+        } else if focused_window_id(socket) != Some(focused) {
             send_action(socket, Action::FocusWindow { id: focused });
         }
     }
@@ -434,6 +459,46 @@ mod tests {
     }
 
     #[test]
+    fn snake_fills_the_second_row_from_the_right() {
+        let grid = shape(2, 2, GridFill::Snake);
+        assert_eq!(grid.target(&[1]), vec![vec![1]]);
+        assert_eq!(grid.target(&[1, 2]), vec![vec![1], vec![2]]);
+        assert_eq!(grid.target(&[1, 2, 3]), vec![vec![1], vec![2, 3]]);
+        assert_eq!(grid.target(&[1, 2, 3, 4]), vec![vec![1, 4], vec![2, 3]]);
+
+        let grid = shape(2, 3, GridFill::Snake);
+        assert_eq!(grid.target(&[1, 2, 3, 4]), vec![vec![1], vec![2], vec![3, 4]]);
+        assert_eq!(grid.target(&[1, 2, 3, 4, 5]), vec![vec![1], vec![2, 5], vec![3, 4]]);
+        assert_eq!(
+            grid.target(&[1, 2, 3, 4, 5, 6]),
+            vec![vec![1, 6], vec![2, 5], vec![3, 4]]
+        );
+        assert_eq!(
+            grid.target(&[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            vec![vec![1, 6], vec![2, 5], vec![3, 4], vec![7, 8], vec![9]]
+        );
+    }
+
+    #[test]
+    fn snake_reads_back_in_fill_order() {
+        for (max_rows, max_columns) in [(2, 2), (2, 3), (3, 2)] {
+            let grid = shape(max_rows, max_columns, GridFill::Snake);
+            for n in 1..=9u64 {
+                let order: Vec<u64> = (1..=n).collect();
+                let target = grid.target(&order);
+                assert_eq!(
+                    grid.fill_order(&target),
+                    order,
+                    "shape ({}, {}), n = {}",
+                    max_rows,
+                    max_columns,
+                    n
+                );
+            }
+        }
+    }
+
+    #[test]
     fn column_width_shares_the_screen_up_to_max_columns() {
         let grid = shape(2, 3, GridFill::Rows);
         assert_eq!(grid.column_width_percentage(1), 100.0);
@@ -504,7 +569,7 @@ mod tests {
             vec![3, 1, 6, 2, 5, 4],
             vec![2, 4, 6, 1, 3, 5],
         ];
-        for fill in [GridFill::Rows, GridFill::Columns] {
+        for fill in [GridFill::Rows, GridFill::Columns, GridFill::Snake] {
             for direction in [GridDirection::LeftToRight, GridDirection::RightToLeft] {
                 for new_window in [GridNewWindow::Last, GridNewWindow::First, GridNewWindow::AfterFocused] {
                     for (max_rows, max_columns) in [(1, 1), (2, 2), (2, 3), (3, 2), (4, 4)] {

@@ -81,6 +81,8 @@ pub enum GridFill {
     Rows,
     /// one row across max_columns columns, then the next row
     Columns,
+    /// like "columns", but every second row runs back right to left
+    Snake,
 }
 
 /// Which side of the screen the grid starts on
@@ -332,5 +334,14 @@ when_full = "next-workspace"
         let _ = fs::remove_file(&path);
         assert!(matches!(result.global.default_workspace_mode, Mode::Scroll));
         assert_eq!(result.master.column_width_percentage, 60.0);
+    }
+
+    #[test]
+    fn snake_fill_loads_from_toml() {
+        let path = std::env::temp_dir().join(format!("miri-config-snake-{}.toml", std::process::id()));
+        std::fs::write(&path, "[grid]\nfill = \"snake\"\n").unwrap();
+        let config = MiriConfig::from_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(config.expect("config parses").grid.fill, GridFill::Snake);
     }
 }
