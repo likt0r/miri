@@ -493,6 +493,7 @@ mod tests {
                 max_rows: None,
                 max_columns: Some(2),
                 fill: Some(GridFill::Columns),
+                ..Default::default()
             },
         );
         let config = GridConfig {
@@ -500,6 +501,7 @@ mod tests {
             max_columns: 4,
             fill: GridFill::Rows,
             outputs,
+            ..Default::default()
         };
         assert_eq!(
             GridShape::for_output(&config, Some("edp-1")),
