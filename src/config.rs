@@ -9,6 +9,7 @@ struct MiriDefaults;
 
 impl MiriDefaults {
     const DEFAULT_WORKSPACE_MODE: Mode = Mode::Master;
+    const MODE_CYCLE: &[Mode] = &[Mode::Scroll, Mode::Master, Mode::Grid];
     const MASTER_WIDTH_PERCENTAGE: f64 = 50.0;
     const MASTER_MAXIMIZE_SINGLE_WINDOW: bool = true;
     const SCROLL_MAINTAIN_FOCUS_ON_NEW_WINDOW: bool = false;
@@ -23,12 +24,16 @@ impl MiriDefaults {
 pub struct GlobalConfig {
     #[serde(deserialize_with = "deserialize_mode")]
     pub default_workspace_mode: Mode,
+    /// Modes cycle-focused-workspace-mode steps through, in order
+    #[serde(deserialize_with = "deserialize_mode_cycle")]
+    pub mode_cycle: Vec<Mode>,
 }
 
 impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
             default_workspace_mode: MiriDefaults::DEFAULT_WORKSPACE_MODE,
+            mode_cycle: MiriDefaults::MODE_CYCLE.to_vec(),
         }
     }
 }
@@ -161,14 +166,35 @@ fn deserialize_mode<'deserialize, D>(deserializer: D) -> Result<Mode, D::Error>
 where
     D: Deserializer<'deserialize>,
 {
-    match Option::<String>::deserialize(deserializer)? {
-        Some(s) => match s.to_lowercase().as_str() {
-            "scroll" => Ok(Mode::Scroll),
-            "master" => Ok(Mode::Master),
-            "grid" => Ok(Mode::Grid),
-            _ => Ok(MiriDefaults::DEFAULT_WORKSPACE_MODE),
-        },
-        None => Ok(MiriDefaults::DEFAULT_WORKSPACE_MODE),
+    Ok(Option::<String>::deserialize(deserializer)?
+        .and_then(|name| parse_mode(&name))
+        .unwrap_or(MiriDefaults::DEFAULT_WORKSPACE_MODE))
+}
+
+fn deserialize_mode_cycle<'deserialize, D>(deserializer: D) -> Result<Vec<Mode>, D::Error>
+where
+    D: Deserializer<'deserialize>,
+{
+    let mut cycle: Vec<Mode> = Vec::new();
+    for name in Vec::<String>::deserialize(deserializer)? {
+        match parse_mode(&name) {
+            Some(mode) if !cycle.contains(&mode) => cycle.push(mode),
+            Some(_) => {}
+            None => eprintln!("Warning: ignoring unknown mode {:?} in global.mode_cycle", name),
+        }
+    }
+    if cycle.is_empty() {
+        cycle = MiriDefaults::MODE_CYCLE.to_vec();
+    }
+    Ok(cycle)
+}
+
+fn parse_mode(name: &str) -> Option<Mode> {
+    match name.to_lowercase().as_str() {
+        "scroll" => Some(Mode::Scroll),
+        "master" => Some(Mode::Master),
+        "grid" => Some(Mode::Grid),
+        _ => None,
     }
 }
 
@@ -176,11 +202,31 @@ where
 mod tests {
     use super::*;
 
+    fn load_toml(test_name: &str, contents: &str) -> MiriConfig {
+        let path = std::env::temp_dir().join(format!("miri-{}-{}.toml", test_name, std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        let config = MiriConfig::from_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        config.expect("config parses")
+    }
+
+    #[test]
+    fn mode_cycle_loads_from_toml() {
+        let config = load_toml("mode-cycle", "[global]\nmode_cycle = [\"Master\", \"bogus\", \"scroll\", \"master\"]\n");
+        assert_eq!(config.global.mode_cycle, vec![Mode::Master, Mode::Scroll]);
+    }
+
+    #[test]
+    fn mode_cycle_defaults_to_every_mode() {
+        let config = load_toml("mode-cycle-default", "[global]\nmode_cycle = []\n");
+        assert_eq!(config.global.mode_cycle, MiriDefaults::MODE_CYCLE.to_vec());
+        assert_eq!(MiriConfig::default().global.mode_cycle, MiriDefaults::MODE_CYCLE.to_vec());
+    }
+
     #[test]
     fn grid_settings_and_output_overrides_load_from_toml() {
-        let path = std::env::temp_dir().join(format!("miri-config-test-{}.toml", std::process::id()));
-        std::fs::write(
-            &path,
+        let config = load_toml(
+            "grid",
             r#"
 [global]
 default_workspace_mode = "grid"
@@ -192,11 +238,7 @@ fill = "columns"
 [grid.outputs.eDP-1]
 max_columns = 2
 "#,
-        )
-        .unwrap();
-        let config = MiriConfig::from_file(&path);
-        std::fs::remove_file(&path).unwrap();
-        let config = config.expect("config parses");
+        );
 
         assert_eq!(config.global.default_workspace_mode, Mode::Grid);
         assert_eq!(config.grid.max_rows, 3);

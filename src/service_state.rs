@@ -76,12 +76,12 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn cycle(&mut self) {
-        *self = match *self {
-            Mode::Scroll => Mode::Master,
-            Mode::Master => Mode::Grid,
-            Mode::Grid => Mode::Scroll,
-        };
+    /// The mode after this one in `cycle`; the first one if this mode is not part of it.
+    pub fn next_in(self, cycle: &[Mode]) -> Mode {
+        match cycle.iter().position(|mode| *mode == self) {
+            Some(index) => cycle[(index + 1) % cycle.len()],
+            None => cycle.first().copied().unwrap_or(self),
+        }
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -296,5 +296,19 @@ mod tests {
         let focused = layout.get_focused_workspace().expect("workspace 1 is focused");
         assert_eq!(focused.id, 1);
         assert_eq!(focused.output.as_deref(), Some("eDP-1"));
+    }
+
+    #[test]
+    fn next_in_steps_through_the_cycle_and_wraps() {
+        let cycle = [Mode::Scroll, Mode::Master];
+        assert_eq!(Mode::Scroll.next_in(&cycle), Mode::Master);
+        assert_eq!(Mode::Master.next_in(&cycle), Mode::Scroll);
+    }
+
+    #[test]
+    fn next_in_starts_the_cycle_from_a_mode_outside_it() {
+        assert_eq!(Mode::Master.next_in(&[Mode::Scroll]), Mode::Scroll);
+        assert_eq!(Mode::Scroll.next_in(&[Mode::Scroll]), Mode::Scroll);
+        assert_eq!(Mode::Master.next_in(&[]), Mode::Master);
     }
 }
