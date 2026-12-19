@@ -1,22 +1,36 @@
 use niri_ipc::{Window, socket::Socket};
 pub mod grid;
 pub mod master;
+pub mod next_workspace;
 pub mod scroll;
 
 use crate::{
-    config::MiriConfig,
+    config::{GridWhenFull, MiriConfig},
     layout::{
-        grid::{arrange_grid, columns_of},
+        grid::{GridChange, GridShape, arrange_grid, columns_of},
+        next_workspace::move_to_next_workspace_if_full,
         master::{force_master_layout, handle_master_gain_window, handle_master_lose_window},
         scroll::force_scroll_layout,
     },
     service_state::{MiriWindow, MiriWorkspace, Mode},
 };
 
+/// How a window came to a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrival {
+    /// it just opened
+    Opened,
+    /// it was moved here from another workspace
+    MovedIn,
+    /// it was floating and is tiled now
+    Tiled,
+}
+
 pub trait WorkspaceLayout {
     fn gain_window(
         &self,
         new_window: &Window,
+        arrival: Arrival,
         config: &MiriConfig,
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
@@ -30,6 +44,7 @@ impl WorkspaceLayout for MiriWorkspace {
     fn gain_window(
         &self,
         new_window: &Window,
+        arrival: Arrival,
         config: &MiriConfig,
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
@@ -43,7 +58,24 @@ impl WorkspaceLayout for MiriWorkspace {
                 handle_master_gain_window(self, new_window, config, action_socket, previous_focused_window);
             }
             Mode::Grid => {
-                arrange_grid(self.id, self.output.as_deref(), Some(new_window.id), None, &config.grid, action_socket);
+                // only windows that just opened move on: a window moved here on purpose stays
+                let shape = GridShape::for_output(&config.grid, self.output.as_deref());
+                if arrival == Arrival::Opened
+                    && shape.when_full == GridWhenFull::NextWorkspace
+                    && move_to_next_workspace_if_full(action_socket, self.id, new_window.id, shape.capacity())
+                {
+                    return;
+                }
+                arrange_grid(
+                    self.id,
+                    self.output.as_deref(),
+                    GridChange::Gained {
+                        window: new_window.id,
+                        focused_before: previous_focused_window.map(|w| w.id),
+                    },
+                    &config.grid,
+                    action_socket,
+                );
             }
             Mode::Scroll => {}
         }
@@ -60,7 +92,15 @@ impl WorkspaceLayout for MiriWorkspace {
                 let before = before
                     .filter(|before| before.id == self.id)
                     .map(columns_of);
-                arrange_grid(self.id, self.output.as_deref(), None, before.as_ref(), &config.grid, action_socket)
+                arrange_grid(
+                    self.id,
+                    self.output.as_deref(),
+                    GridChange::Lost {
+                        before: before.as_ref(),
+                    },
+                    &config.grid,
+                    action_socket,
+                )
             }
             Mode::Scroll => {}
         }
@@ -68,7 +108,7 @@ impl WorkspaceLayout for MiriWorkspace {
     fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig) {
         match self.mode {
             Mode::Master => force_master_layout(windows, socket, config),
-            Mode::Grid => arrange_grid(self.id, self.output.as_deref(), None, None, &config.grid, socket),
+            Mode::Grid => arrange_grid(self.id, self.output.as_deref(), GridChange::Rearrange, &config.grid, socket),
             Mode::Scroll => {
                 if config.scroll.spread_windows_on_enter {
                     force_scroll_layout(windows, socket, config.scroll.column_width_percentage);

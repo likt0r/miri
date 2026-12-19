@@ -8,6 +8,10 @@
 //! columns: [1/4] [2/5] [3/6] [7/8] ...   one row across all columns, then the next row
 //! ```
 //!
+//! `direction` mirrors the columns on screen: right-to-left puts the first window on the right and adds further
+//! columns to its left. `new_window` places a window that joins the workspace: last (the next free slot), first
+//! (every other window moves one slot on), or right after the window that was focused before it opened.
+//!
 //! The layout is rebuilt from niri's actual state after every step, so it also tidies up after windows close
 //! (the remaining windows move up) or were moved around by hand. Every step is a `consume-or-expel` action on a
 //! window id, which needs no focus change.
@@ -15,7 +19,7 @@
 use niri_ipc::{Action, Request, Response, SizeChange, socket::Socket};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{GridConfig, GridFill};
+use crate::config::{GridConfig, GridDirection, GridFill, GridNewWindow, GridWhenFull};
 use crate::niri_ipc_utils::send_action;
 use crate::service_state::MiriWorkspace;
 
@@ -33,6 +37,9 @@ pub struct GridShape {
     pub max_rows: usize,
     pub max_columns: usize,
     pub fill: GridFill,
+    pub direction: GridDirection,
+    pub new_window: GridNewWindow,
+    pub when_full: GridWhenFull,
 }
 
 impl GridShape {
@@ -51,7 +58,14 @@ impl GridShape {
                 .unwrap_or(config.max_columns)
                 .max(1),
             fill: output_config.and_then(|o| o.fill).unwrap_or(config.fill),
+            direction: output_config.and_then(|o| o.direction).unwrap_or(config.direction),
+            new_window: output_config.and_then(|o| o.new_window).unwrap_or(config.new_window),
+            when_full: output_config.and_then(|o| o.when_full).unwrap_or(config.when_full),
         }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.max_rows * self.max_columns
     }
 
     /// (column, row) of the window at position `index` in fill order.
@@ -80,35 +94,25 @@ impl GridShape {
         }
     }
 
-    /// Windows in fill order. `new_window` goes last, so it takes the next free slot instead of wherever
-    /// niri opened it.
-    pub fn fill_order(&self, columns: &Columns, new_window: Option<u64>) -> Vec<u64> {
-        // read the grid without the new window: niri opens it as a column somewhere in the middle, which would
-        // shift the column index of everything to its right
-        let without_new: Columns = columns
-            .iter()
-            .map(|ids| {
-                ids.iter()
-                    .copied()
-                    .filter(|id| Some(*id) != new_window)
-                    .collect::<Vec<u64>>()
-            })
-            .filter(|ids| !ids.is_empty())
-            .collect();
-        let mut windows: Vec<((usize, usize, usize), u64)> = without_new
+    /// Windows in fill order.
+    pub fn fill_order(&self, columns: &Columns) -> Vec<u64> {
+        let mut windows: Vec<((usize, usize, usize), u64)> = columns
             .iter()
             .enumerate()
             .flat_map(|(column, ids)| ids.iter().enumerate().map(move |(row, id)| ((column, row), *id)))
             .map(|((column, row), id)| (self.fill_order_key(column, row), id))
             .collect();
         windows.sort();
-        let mut order: Vec<u64> = windows.into_iter().map(|(_, id)| id).collect();
-        if let Some(new_window) = new_window {
-            if columns.iter().flatten().any(|id| *id == new_window) {
-                order.push(new_window);
-            }
+        windows.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The columns as they would be left-to-right: reversed for right-to-left, unchanged otherwise.
+    fn oriented(&self, columns: &Columns) -> Columns {
+        let mut columns = columns.clone();
+        if self.direction == GridDirection::RightToLeft {
+            columns.reverse();
         }
-        order
+        columns
     }
 
     pub fn target(&self, order: &[u64]) -> Columns {
@@ -122,6 +126,10 @@ impl GridShape {
             target[column].push(*id);
         }
         target
+    }
+
+    pub fn physical_target(&self, order: &[u64]) -> Columns {
+        self.oriented(&self.target(order))
     }
 
     /// Column width in percent of the screen: the columns share it until there are more than `max_columns`.
@@ -214,35 +222,69 @@ fn focused_window_id(socket: &mut Socket) -> Option<u64> {
     }
 }
 
+/// What changed on the workspace before it is arranged again.
+#[derive(Debug, Clone, Copy)]
+pub enum GridChange<'a> {
+    /// a window joined the workspace; `focused_before` is the window that had focus before it
+    Gained { window: u64, focused_before: Option<u64> },
+    /// a window left; `before` are the physical columns as they were before it left, when known
+    Lost { before: Option<&'a Columns> },
+    /// rebuild the grid from the current order
+    Rearrange,
+}
+
 /// The order to lay the windows out in: read from `before` (the workspace before it lost a window) when given,
-/// otherwise from the current layout with `new_window` last.
-pub fn arrange_order(
-    shape: &GridShape,
-    current: &Columns,
-    new_window: Option<u64>,
-    before: Option<&Columns>,
-) -> Vec<u64> {
-    let present = |id: &u64| current.iter().flatten().any(|other| other == id);
-    match before {
-        Some(before) => {
-            let mut order: Vec<u64> = shape.fill_order(before, None).into_iter().filter(present).collect();
+/// otherwise from the current layout, placing a newly gained window according to `shape.new_window`.
+pub fn arrange_order(shape: &GridShape, current: &Columns, change: &GridChange) -> Vec<u64> {
+    match change {
+        GridChange::Gained { window, focused_before } => {
+            // read the grid without the new window: niri opens it as a column somewhere in the middle, which
+            // would shift the column index of everything to its right
+            let without_new: Columns = current
+                .iter()
+                .map(|ids| ids.iter().copied().filter(|id| id != window).collect::<Vec<u64>>())
+                .filter(|ids| !ids.is_empty())
+                .collect();
+            let present = current.iter().flatten().any(|id| id == window);
+            let mut order = shape.fill_order(&shape.oriented(&without_new));
+            if present {
+                match shape.new_window {
+                    GridNewWindow::Last => order.push(*window),
+                    GridNewWindow::First => order.insert(0, *window),
+                    GridNewWindow::AfterFocused => match *focused_before {
+                        Some(focused) if focused != *window && order.contains(&focused) => {
+                            let index = order.iter().position(|id| *id == focused).expect("just found") + 1;
+                            order.insert(index, *window);
+                        }
+                        _ => order.push(*window),
+                    },
+                }
+            }
+            order
+        }
+        GridChange::Lost { before: Some(before) } => {
+            let present = |id: &u64| current.iter().flatten().any(|other| other == id);
+            let mut order: Vec<u64> = shape
+                .fill_order(&shape.oriented(before))
+                .into_iter()
+                .filter(present)
+                .collect();
             // windows miri had not seen yet go last, in the order they appear
-            for id in shape.fill_order(current, None) {
+            for id in shape.fill_order(&shape.oriented(current)) {
                 if !order.contains(&id) {
                     order.push(id);
                 }
             }
             order
         }
-        None => shape.fill_order(current, new_window),
+        GridChange::Lost { before: None } | GridChange::Rearrange => shape.fill_order(&shape.oriented(current)),
     }
 }
 
 pub fn arrange_grid(
     workspace_id: u64,
     output: Option<&str>,
-    new_window: Option<u64>,
-    before: Option<&Columns>,
+    change: GridChange,
     config: &GridConfig,
     socket: &mut Socket,
 ) {
@@ -255,7 +297,7 @@ pub fn arrange_grid(
         return;
     }
 
-    let target = shape.target(&arrange_order(&shape, &columns, new_window, before));
+    let target = shape.physical_target(&arrange_order(&shape, &columns, &change));
     let focused = focused_window_id(socket);
 
     // every step moves a window by at most one column, so this bound is generous
@@ -309,12 +351,31 @@ mod tests {
     use super::*;
     use crate::config::GridOutputConfig;
 
-    fn shape(max_rows: usize, max_columns: usize, fill: GridFill) -> GridShape {
+    fn shape_with(
+        max_rows: usize,
+        max_columns: usize,
+        fill: GridFill,
+        direction: GridDirection,
+        new_window: GridNewWindow,
+    ) -> GridShape {
         GridShape {
             max_rows,
             max_columns,
             fill,
+            direction,
+            new_window,
+            when_full: GridWhenFull::AddColumn,
         }
+    }
+
+    fn shape(max_rows: usize, max_columns: usize, fill: GridFill) -> GridShape {
+        shape_with(
+            max_rows,
+            max_columns,
+            fill,
+            GridDirection::LeftToRight,
+            GridNewWindow::Last,
+        )
     }
 
     /// niri's consume-or-expel by window id, as observed on niri 26.04: a window alone in its column joins the
@@ -385,18 +446,28 @@ mod tests {
         let rows = shape(2, 3, GridFill::Rows);
         // niri opened window 9 next to the focused window 2
         let current = vec![vec![1], vec![2], vec![9], vec![3]];
-        assert_eq!(rows.fill_order(&current, Some(9)), vec![1, 2, 3, 9]);
+        let change = GridChange::Gained {
+            window: 9,
+            focused_before: None,
+        };
+        assert_eq!(arrange_order(&rows, &current, &change), vec![1, 2, 3, 9]);
 
         let columns = shape(2, 3, GridFill::Columns);
         let current = vec![vec![1, 4], vec![2, 5], vec![3], vec![7, 8]];
-        assert_eq!(columns.fill_order(&current, None), vec![1, 2, 3, 4, 5, 7, 8]);
+        assert_eq!(columns.fill_order(&current), vec![1, 2, 3, 4, 5, 7, 8]);
     }
 
     #[test]
     fn a_new_window_joins_the_next_free_slot() {
         let grid = shape(2, 3, GridFill::Rows);
         let current = vec![vec![1, 2], vec![9], vec![3]];
-        let target = grid.target(&grid.fill_order(&current, Some(9)));
+        let change = GridChange::Gained {
+            window: 9,
+            focused_before: None,
+        };
+        let order = arrange_order(&grid, &current, &change);
+        assert_eq!(order, vec![1, 2, 3, 9]);
+        let target = grid.physical_target(&order);
         assert_eq!(target, vec![vec![1, 2], vec![3, 9]]);
         assert_eq!(arrange_simulated(current, &target).0, target);
     }
@@ -406,14 +477,14 @@ mod tests {
         let grid = shape(2, 3, GridFill::Rows);
         // window 2 closed out of [1,2] [3,4] [5]
         let current = vec![vec![1], vec![3, 4], vec![5]];
-        let target = grid.target(&grid.fill_order(&current, None));
+        let target = grid.physical_target(&arrange_order(&grid, &current, &GridChange::Rearrange));
         assert_eq!(target, vec![vec![1, 3], vec![4, 5]]);
         assert_eq!(arrange_simulated(current, &target).0, target);
     }
 
     #[test]
     fn every_arrangement_converges_to_the_target() {
-        // all ways to split 1..=n windows into columns, for both fills and a few shapes
+        // all ways to split 1..=n windows into columns, for both fills, directions and new-window modes
         fn splits(ids: &[u64]) -> Vec<Columns> {
             if ids.is_empty() {
                 return vec![vec![]];
@@ -434,15 +505,27 @@ mod tests {
             vec![2, 4, 6, 1, 3, 5],
         ];
         for fill in [GridFill::Rows, GridFill::Columns] {
-            for (max_rows, max_columns) in [(1, 1), (2, 2), (2, 3), (3, 2), (4, 4)] {
-                let grid = shape(max_rows, max_columns, fill);
-                for permutation in &permutations {
-                    for count in 1..=permutation.len() {
-                        for current in splits(&permutation[..count]) {
-                            for new_window in [None, Some(permutation[count - 1])] {
-                                let target = grid.target(&grid.fill_order(&current, new_window));
-                                let (arranged, _) = arrange_simulated(current.clone(), &target);
-                                assert_eq!(arranged, target, "from {:?} with {:?}", current, grid);
+            for direction in [GridDirection::LeftToRight, GridDirection::RightToLeft] {
+                for new_window in [GridNewWindow::Last, GridNewWindow::First, GridNewWindow::AfterFocused] {
+                    for (max_rows, max_columns) in [(1, 1), (2, 2), (2, 3), (3, 2), (4, 4)] {
+                        let grid = shape_with(max_rows, max_columns, fill, direction, new_window);
+                        for permutation in &permutations {
+                            for count in 1..=permutation.len() {
+                                for current in splits(&permutation[..count]) {
+                                    let gained = GridChange::Gained {
+                                        window: permutation[count - 1],
+                                        focused_before: Some(permutation[0]),
+                                    };
+                                    for change in [gained, GridChange::Rearrange] {
+                                        let target = grid.physical_target(&arrange_order(&grid, &current, &change));
+                                        let (arranged, _) = arrange_simulated(current.clone(), &target);
+                                        assert_eq!(
+                                            arranged, target,
+                                            "from {:?} with {:?} and {:?}",
+                                            current, grid, change
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -456,11 +539,13 @@ mod tests {
         let grid = shape(2, 3, GridFill::Columns);
         // [1,4] [2] [3]; niri opened 5 next to the focused window 2
         let current = vec![vec![1, 4], vec![2], vec![5], vec![3]];
-        assert_eq!(grid.fill_order(&current, Some(5)), vec![1, 2, 3, 4, 5]);
-        assert_eq!(
-            grid.target(&grid.fill_order(&current, Some(5))),
-            vec![vec![1, 4], vec![2, 5], vec![3]]
-        );
+        let change = GridChange::Gained {
+            window: 5,
+            focused_before: None,
+        };
+        let order = arrange_order(&grid, &current, &change);
+        assert_eq!(order, vec![1, 2, 3, 4, 5]);
+        assert_eq!(grid.physical_target(&order), vec![vec![1, 4], vec![2, 5], vec![3]]);
     }
 
     #[test]
@@ -469,9 +554,10 @@ mod tests {
         let before = vec![vec![1, 4], vec![2, 5], vec![3, 6], vec![7]];
         // 2 closed; niri moved 5 up into its place
         let current = vec![vec![1, 4], vec![5], vec![3, 6], vec![7]];
-        let order = arrange_order(&grid, &current, None, Some(&before));
+        let change = GridChange::Lost { before: Some(&before) };
+        let order = arrange_order(&grid, &current, &change);
         assert_eq!(order, vec![1, 3, 4, 5, 6, 7]);
-        let target = grid.target(&order);
+        let target = grid.physical_target(&order);
         assert_eq!(target, vec![vec![1, 5], vec![3, 6], vec![4, 7]]);
         assert_eq!(arrange_simulated(current, &target).0, target);
     }
@@ -480,8 +566,85 @@ mod tests {
     fn an_arranged_grid_needs_no_steps() {
         let grid = shape(2, 3, GridFill::Columns);
         let current = vec![vec![1, 4], vec![2], vec![3]];
-        let target = grid.target(&grid.fill_order(&current, None));
+        let target = grid.physical_target(&arrange_order(&grid, &current, &GridChange::Rearrange));
         assert_eq!(arrange_simulated(current, &target).1, 0);
+    }
+
+    #[test]
+    fn right_to_left_mirrors_the_columns() {
+        let grid = shape_with(2, 3, GridFill::Rows, GridDirection::RightToLeft, GridNewWindow::Last);
+        let order: Vec<u64> = (1..=5).collect();
+        assert_eq!(grid.physical_target(&order), vec![vec![5], vec![3, 4], vec![1, 2]]);
+    }
+
+    #[test]
+    fn right_to_left_puts_a_gained_window_in_the_next_free_slot() {
+        let grid = shape_with(2, 3, GridFill::Rows, GridDirection::RightToLeft, GridNewWindow::Last);
+        let current = vec![vec![3, 4], vec![9], vec![1, 2]];
+        let change = GridChange::Gained {
+            window: 9,
+            focused_before: None,
+        };
+        let order = arrange_order(&grid, &current, &change);
+        assert_eq!(order, vec![1, 2, 3, 4, 9]);
+        let target = grid.physical_target(&order);
+        assert_eq!(target, vec![vec![9], vec![3, 4], vec![1, 2]]);
+        assert_eq!(arrange_simulated(current, &target).0, target);
+    }
+
+    #[test]
+    fn a_gained_window_can_go_first() {
+        let grid = shape_with(2, 3, GridFill::Rows, GridDirection::LeftToRight, GridNewWindow::First);
+        let current = vec![vec![1, 2], vec![3], vec![9]];
+        let change = GridChange::Gained {
+            window: 9,
+            focused_before: None,
+        };
+        let order = arrange_order(&grid, &current, &change);
+        assert_eq!(order, vec![9, 1, 2, 3]);
+        let target = grid.physical_target(&order);
+        assert_eq!(target, vec![vec![9, 1], vec![2, 3]]);
+        assert_eq!(arrange_simulated(current, &target).0, target);
+    }
+
+    #[test]
+    fn a_gained_window_can_go_after_the_focused_window() {
+        let grid = shape_with(
+            2,
+            3,
+            GridFill::Rows,
+            GridDirection::LeftToRight,
+            GridNewWindow::AfterFocused,
+        );
+        let current = vec![vec![1, 2], vec![3, 4], vec![9]];
+        let change = GridChange::Gained {
+            window: 9,
+            focused_before: Some(2),
+        };
+        let order = arrange_order(&grid, &current, &change);
+        assert_eq!(order, vec![1, 2, 9, 3, 4]);
+        let target = grid.physical_target(&order);
+        assert_eq!(target, vec![vec![1, 2], vec![9, 3], vec![4]]);
+        assert_eq!(arrange_simulated(current, &target).0, target);
+    }
+
+    #[test]
+    fn a_gained_window_after_no_or_unknown_focus_goes_last() {
+        let grid = shape_with(
+            2,
+            3,
+            GridFill::Rows,
+            GridDirection::LeftToRight,
+            GridNewWindow::AfterFocused,
+        );
+        let current = vec![vec![1, 2], vec![9]];
+        for focused_before in [None, Some(42), Some(9)] {
+            let change = GridChange::Gained {
+                window: 9,
+                focused_before,
+            };
+            assert_eq!(arrange_order(&grid, &current, &change), vec![1, 2, 9]);
+        }
     }
 
     #[test]
@@ -493,6 +656,7 @@ mod tests {
                 max_rows: None,
                 max_columns: Some(2),
                 fill: Some(GridFill::Columns),
+                ..Default::default()
             },
         );
         let config = GridConfig {
@@ -500,6 +664,7 @@ mod tests {
             max_columns: 4,
             fill: GridFill::Rows,
             outputs,
+            ..Default::default()
         };
         assert_eq!(
             GridShape::for_output(&config, Some("edp-1")),

@@ -83,12 +83,50 @@ pub enum GridFill {
     Columns,
 }
 
+/// Which side of the screen the grid starts on
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GridDirection {
+    /// the first window is on the left, further columns are added to the right
+    #[default]
+    LeftToRight,
+    /// the first window is on the right, further columns are added to the left
+    RightToLeft,
+}
+
+/// Where a window that joins the grid goes in fill order
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GridNewWindow {
+    /// the next free slot
+    #[default]
+    Last,
+    /// the first slot; every other window moves one slot on
+    First,
+    /// right after the window that was focused before it opened
+    AfterFocused,
+}
+
+/// What happens to a newly opened window when the grid already holds max_rows * max_columns windows
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GridWhenFull {
+    /// the grid grows by columns that scroll off screen
+    #[default]
+    AddColumn,
+    /// the window moves to the next workspace on the same output that has room, and focus follows it
+    NextWorkspace,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GridConfig {
     pub max_rows: usize,
     pub max_columns: usize,
     pub fill: GridFill,
+    pub direction: GridDirection,
+    pub new_window: GridNewWindow,
+    pub when_full: GridWhenFull,
     /// per-output overrides, keyed by output name (e.g. "eDP-1")
     pub outputs: HashMap<String, GridOutputConfig>,
 }
@@ -99,6 +137,9 @@ impl Default for GridConfig {
             max_rows: MiriDefaults::GRID_MAX_ROWS,
             max_columns: MiriDefaults::GRID_MAX_COLUMNS,
             fill: GridFill::default(),
+            direction: GridDirection::default(),
+            new_window: GridNewWindow::default(),
+            when_full: GridWhenFull::default(),
             outputs: HashMap::new(),
         }
     }
@@ -110,6 +151,9 @@ pub struct GridOutputConfig {
     pub max_rows: Option<usize>,
     pub max_columns: Option<usize>,
     pub fill: Option<GridFill>,
+    pub direction: Option<GridDirection>,
+    pub new_window: Option<GridNewWindow>,
+    pub when_full: Option<GridWhenFull>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,9 +278,12 @@ default_workspace_mode = "grid"
 [grid]
 max_rows = 3
 fill = "columns"
+direction = "right-to-left"
+new_window = "after-focused"
 
 [grid.outputs.eDP-1]
 max_columns = 2
+when_full = "next-workspace"
 "#,
         );
 
@@ -244,9 +291,13 @@ max_columns = 2
         assert_eq!(config.grid.max_rows, 3);
         assert_eq!(config.grid.max_columns, MiriDefaults::GRID_MAX_COLUMNS);
         assert_eq!(config.grid.fill, GridFill::Columns);
+        assert_eq!(config.grid.direction, GridDirection::RightToLeft);
+        assert_eq!(config.grid.new_window, GridNewWindow::AfterFocused);
+        assert_eq!(config.grid.when_full, GridWhenFull::AddColumn);
         let (name, output) = config.grid.outputs.iter().next().expect("one output override");
         assert!(name.eq_ignore_ascii_case("eDP-1"), "output name was {:?}", name);
         assert_eq!(output.max_columns, Some(2));
         assert_eq!(output.max_rows, None);
+        assert_eq!(output.when_full, Some(GridWhenFull::NextWorkspace));
     }
 }
