@@ -1,4 +1,4 @@
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::ipc::miri_socket_path;
@@ -9,7 +9,8 @@ pub struct MiriListener {
 }
 
 pub struct MiriSocket {
-    pub reader: BufReader<tokio::io::ReadHalf<UnixStream>>,
+    pub reader: BufReader<ReadHalf<UnixStream>>,
+    writer: Option<WriteHalf<UnixStream>>,
 }
 
 impl MiriListener {
@@ -21,9 +22,10 @@ impl MiriListener {
 
     pub async fn accept(&self) -> MiriSocket {
         let (stream, _) = self.listener.accept().await.expect("Failed to accept connection");
-        let (read_half, _) = tokio::io::split(stream);
+        let (read_half, write_half) = tokio::io::split(stream);
         MiriSocket {
             reader: BufReader::new(read_half),
+            writer: Some(write_half),
         }
     }
 }
@@ -39,5 +41,9 @@ impl MiriSocket {
                 None
             }
         }
+    }
+
+    pub fn take_writer(&mut self) -> Option<WriteHalf<UnixStream>> {
+        self.writer.take()
     }
 }
