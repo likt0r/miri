@@ -157,7 +157,11 @@ fn handle_niri_event(
                         .find(|workspace| workspace.id == previous_workspace.id)
                         .expect("Could not get previous_focused_workspace_current_state. Somehow, a workspace was destroyed when a window moved to another workspace");
 
-                    previous_focused_workspace_current_state.lose_window(&service_state.config, action_socket);
+                    previous_focused_workspace_current_state.lose_window(
+                        Some(previous_workspace),
+                        &service_state.config,
+                        action_socket,
+                    );
                     current_workspace.gain_window(window, &service_state.config, action_socket, None);
                     return;
                 }
@@ -175,7 +179,11 @@ fn handle_niri_event(
                             action_socket,
                             previous_workspace.get_focused_window(),
                         ),
-                        (false, true) => current_workspace.lose_window(&service_state.config, action_socket),
+                        (false, true) => current_workspace.lose_window(
+                            Some(previous_workspace),
+                            &service_state.config,
+                            action_socket,
+                        ),
                         _ => {}
                     }
                 };
@@ -184,7 +192,8 @@ fn handle_niri_event(
         niri_ipc::Event::WindowClosed { id: _ } => {
             println!("[EVENT]: window closed");
             let current_workspace = service_state.current_layout.get_focused_workspace();
-            current_workspace.lose_window(&service_state.config, action_socket);
+            let previous_workspace = service_state.previous_layout.get_focused_workspace();
+            current_workspace.lose_window(Some(previous_workspace), &service_state.config, action_socket);
         }
         niri_ipc::Event::WindowsChanged { windows: _ } => {
             println!("[EVENT]: windows changed");

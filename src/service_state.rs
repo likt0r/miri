@@ -87,13 +87,15 @@ impl Layout {
 pub enum Mode {
     Scroll,
     Master,
+    Grid,
 }
 
 impl Mode {
     pub fn cycle(&mut self) {
         *self = match *self {
             Mode::Scroll => Mode::Master,
-            Mode::Master => Mode::Scroll,
+            Mode::Master => Mode::Grid,
+            Mode::Grid => Mode::Scroll,
         };
     }
 
@@ -101,6 +103,7 @@ impl Mode {
         match self {
             Mode::Scroll => "scroll",
             Mode::Master => "master",
+            Mode::Grid => "grid",
         }
     }
 }

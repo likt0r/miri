@@ -1,10 +1,12 @@
 use niri_ipc::{Window, socket::Socket};
+pub mod grid;
 pub mod master;
 pub mod scroll;
 
 use crate::{
     config::MiriConfig,
     layout::{
+        grid::{arrange_grid, columns_of},
         master::{force_master_layout, handle_master_gain_window, handle_master_lose_window},
         scroll::force_scroll_layout,
     },
@@ -19,7 +21,8 @@ pub trait WorkspaceLayout {
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
     );
-    fn lose_window(&self, config: &MiriConfig, action_socket: &mut Socket);
+    /// `before` is this workspace as it was before it lost the window (layouts that care about the old order)
+    fn lose_window(&self, before: Option<&MiriWorkspace>, config: &MiriConfig, action_socket: &mut Socket);
     fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig);
 }
 
@@ -39,14 +42,25 @@ impl WorkspaceLayout for MiriWorkspace {
             Mode::Master => {
                 handle_master_gain_window(self, new_window, config, action_socket, previous_focused_window);
             }
+            Mode::Grid => {
+                arrange_grid(self.id, Some(&self.output), Some(new_window.id), None, &config.grid, action_socket);
+            }
             Mode::Scroll => {}
         }
     }
 
-    fn lose_window(&self, config: &MiriConfig, action_socket: &mut Socket) {
+    fn lose_window(&self, before: Option<&MiriWorkspace>, config: &MiriConfig, action_socket: &mut Socket) {
         match self.mode {
             Mode::Master => {
                 handle_master_lose_window(self, config, action_socket);
+            }
+            Mode::Grid => {
+                // niri closes the gap by moving the windows below up, which scrambles a row-wise fill order;
+                // the order from before is the one to keep
+                let before = before
+                    .filter(|before| before.id == self.id)
+                    .map(columns_of);
+                arrange_grid(self.id, Some(&self.output), None, before.as_ref(), &config.grid, action_socket)
             }
             Mode::Scroll => {}
         }
@@ -54,6 +68,7 @@ impl WorkspaceLayout for MiriWorkspace {
     fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig) {
         match self.mode {
             Mode::Master => force_master_layout(windows, socket, config),
+            Mode::Grid => arrange_grid(self.id, Some(&self.output), None, None, &config.grid, socket),
             Mode::Scroll => {
                 if config.scroll.spread_windows_on_enter {
                     force_scroll_layout(windows, socket, config.scroll.column_width_percentage);
