@@ -1,6 +1,7 @@
 use niri_ipc::{Window, socket::Socket};
 pub mod grid;
 pub mod master;
+pub mod next_workspace;
 pub mod scroll;
 
 use crate::{
