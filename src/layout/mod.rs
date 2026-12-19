@@ -6,7 +6,7 @@ pub mod scroll;
 use crate::{
     config::MiriConfig,
     layout::{
-        grid::{arrange_grid, columns_of},
+        grid::{GridChange, arrange_grid, columns_of},
         master::{force_master_layout, handle_master_gain_window, handle_master_lose_window},
         scroll::force_scroll_layout,
     },
@@ -43,7 +43,16 @@ impl WorkspaceLayout for MiriWorkspace {
                 handle_master_gain_window(self, new_window, config, action_socket, previous_focused_window);
             }
             Mode::Grid => {
-                arrange_grid(self.id, Some(&self.output), Some(new_window.id), None, &config.grid, action_socket);
+                arrange_grid(
+                    self.id,
+                    Some(&self.output),
+                    GridChange::Gained {
+                        window: new_window.id,
+                        focused_before: previous_focused_window.map(|w| w.id),
+                    },
+                    &config.grid,
+                    action_socket,
+                );
             }
             Mode::Scroll => {}
         }
@@ -60,7 +69,15 @@ impl WorkspaceLayout for MiriWorkspace {
                 let before = before
                     .filter(|before| before.id == self.id)
                     .map(columns_of);
-                arrange_grid(self.id, Some(&self.output), None, before.as_ref(), &config.grid, action_socket)
+                arrange_grid(
+                    self.id,
+                    Some(&self.output),
+                    GridChange::Lost {
+                        before: before.as_ref(),
+                    },
+                    &config.grid,
+                    action_socket,
+                )
             }
             Mode::Scroll => {}
         }
@@ -68,7 +85,7 @@ impl WorkspaceLayout for MiriWorkspace {
     fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig) {
         match self.mode {
             Mode::Master => force_master_layout(windows, socket, config),
-            Mode::Grid => arrange_grid(self.id, Some(&self.output), None, None, &config.grid, socket),
+            Mode::Grid => arrange_grid(self.id, Some(&self.output), GridChange::Rearrange, &config.grid, socket),
             Mode::Scroll => {
                 if config.scroll.spread_windows_on_enter {
                     force_scroll_layout(windows, socket, config.scroll.column_width_percentage);
