@@ -355,7 +355,15 @@ pub fn arrange_grid(
     }
 
     if let Some(focused) = focused {
-        if focused_window_id(socket) != Some(focused) {
+        // While arranging, the new window briefly had a column of its own further right, and niri scrolled the
+        // view to show it. When every column now fits on screen, scroll back to the first column: focusing it
+        // brings the view to the left edge, and focusing the window again no longer scrolls since it is visible.
+        // Only on the focused workspace, focusing a window elsewhere would switch workspaces.
+        let focused_column = target.iter().position(|column| column.contains(&focused));
+        if target.len() <= shape.max_columns && focused_column.is_some_and(|column| column > 0) {
+            send_action(socket, Action::FocusWindow { id: target[0][0] });
+            send_action(socket, Action::FocusWindow { id: focused });
+        } else if focused_window_id(socket) != Some(focused) {
             send_action(socket, Action::FocusWindow { id: focused });
         }
     }
