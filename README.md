@@ -120,6 +120,8 @@ Miri can be configured though `~/.config/miri/config.toml`. These options are no
 [global]
 # Default mode for new workspaces: "master" or "scroll"
 default_workspace_mode = "master"
+# Modes that cycle-focused-workspace-mode steps through, in order
+mode_cycle = ["scroll", "master"]
 
 # Settings for the master layout mode
 [master]

@@ -41,7 +41,7 @@ impl CliRunner for MiriAction {
         match self {
             MiriAction::CycleFocusedWorkspaceMode => {
                 println!("[ACTION]: CycleFocusedWorkspaceMode");
-                focused_workspace.mode.cycle();
+                focused_workspace.mode = focused_workspace.mode.next_in(&service_state.config.global.mode_cycle);
             }
             MiriAction::SetFocusedWorkspaceMode { mode } => {
                 println!("[ACTION]: SetFocusedWorkspaceMode to {:?}", mode);
