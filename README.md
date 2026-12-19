@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/c31b51f0-7328-478a-9061-3b0b2978ae61
 | Mode         | Status        |
 | ------------ | ------------- |
 | Master       | 🟡 In Progress (usable)|
-| Grid         | 📋 Planned     |
+| Grid         | 🟡 In Progress (usable)|
 | Hybrid       | 📋 Planned     |
 | Drag and Pan | 📋 Planned     |
 | Dwindle      | ❌ Not Planned |
@@ -63,6 +63,7 @@ All miri actions can be spawned via `miri action <action-name>`. You can list al
 ```js
 Mod+S { spawn "miri" "action" "set-focused-workspace-mode" "scroll"; }
 Mod+M { spawn "miri" "action" "set-focused-workspace-mode" "master"; }
+Mod+G { spawn "miri" "action" "set-focused-workspace-mode" "grid"; }
 Mod+C { spawn "miri" "action" "cycle-focused-workspace-mode"; }
 ```
 ## Overrides setup
@@ -119,7 +120,7 @@ Miri can be configured though `~/.config/miri/config.toml`. These options are no
 
 ```toml
 [global]
-# Default mode for new workspaces: "master" or "scroll"
+# Default mode for new workspaces: "master", "grid" or "scroll"
 default_workspace_mode = "master"
 
 # Settings for the master layout mode
@@ -128,6 +129,21 @@ default_workspace_mode = "master"
 column_width_percentage = 50.0
 # If true, single windows take full width
 maximize_single_window = true
+
+# Settings for the grid layout mode
+[grid]
+# Windows per column before a new column is started
+max_rows = 2
+# Columns that share the screen width; windows beyond max_rows * max_columns go into
+# extra columns of the same width that scroll off screen
+max_columns = 3
+# "rows": fill a column top to bottom, then start the next (1 2 | 3 4 | 5 6)
+# "columns": fill the first row left to right, then the next row (1 4 | 2 5 | 3 6)
+fill = "rows"
+
+# Per monitor overrides, keyed by output name as `niri msg outputs` shows it
+[grid.outputs.eDP-1]
+max_columns = 2
 
 # Settings for the scroll layout mode
 [scroll]

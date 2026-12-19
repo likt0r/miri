@@ -164,7 +164,11 @@ fn handle_niri_event(
                 if let Some(left_workspace_current_state) =
                     service_state.current_layout.workspaces.get(&previous_workspace.id)
                 {
-                    left_workspace_current_state.lose_window(&service_state.config, action_socket);
+                    left_workspace_current_state.lose_window(
+                        Some(previous_workspace),
+                        &service_state.config,
+                        action_socket,
+                    );
                 }
                 current_workspace.gain_window(window, &service_state.config, action_socket, None);
                 return;
@@ -183,7 +187,11 @@ fn handle_niri_event(
                         action_socket,
                         previous_workspace.get_focused_window(),
                     ),
-                    (false, true) => current_workspace.lose_window(&service_state.config, action_socket),
+                    (false, true) => current_workspace.lose_window(
+                        Some(previous_workspace),
+                        &service_state.config,
+                        action_socket,
+                    ),
                     _ => {}
                 }
             };
@@ -195,7 +203,7 @@ fn handle_niri_event(
                 return;
             };
             if let Some(current_workspace) = service_state.current_layout.workspaces.get(&previous_workspace.id) {
-                current_workspace.lose_window(&service_state.config, action_socket);
+                current_workspace.lose_window(Some(previous_workspace), &service_state.config, action_socket);
             }
         }
         niri_ipc::Event::WindowsChanged { windows: _ } => {

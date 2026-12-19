@@ -1,5 +1,6 @@
 use config::{Config, ConfigError, File};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::service_state::Mode;
@@ -13,6 +14,8 @@ impl MiriDefaults {
     const SCROLL_MAINTAIN_FOCUS_ON_NEW_WINDOW: bool = false;
     const SCROLL_SPREAD_WINDOWS_ON_ENTER: bool = false;
     const SCROLL_COLUMN_WIDTH_PERCENTAGE: f64 = 50.0;
+    const GRID_MAX_ROWS: usize = 2;
+    const GRID_MAX_COLUMNS: usize = 3;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,12 +67,53 @@ impl Default for ScrollConfig {
     }
 }
 
+/// Order in which the grid fills up, see layout/grid.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GridFill {
+    /// a column fills up to max_rows before the next column starts
+    #[default]
+    Rows,
+    /// one row across max_columns columns, then the next row
+    Columns,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridConfig {
+    pub max_rows: usize,
+    pub max_columns: usize,
+    pub fill: GridFill,
+    /// per-output overrides, keyed by output name (e.g. "eDP-1")
+    pub outputs: HashMap<String, GridOutputConfig>,
+}
+
+impl Default for GridConfig {
+    fn default() -> Self {
+        Self {
+            max_rows: MiriDefaults::GRID_MAX_ROWS,
+            max_columns: MiriDefaults::GRID_MAX_COLUMNS,
+            fill: GridFill::default(),
+            outputs: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridOutputConfig {
+    pub max_rows: Option<usize>,
+    pub max_columns: Option<usize>,
+    pub fill: Option<GridFill>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MiriConfig {
     pub global: GlobalConfig,
     pub master: MasterConfig,
     pub scroll: ScrollConfig,
+    pub grid: GridConfig,
 }
 
 impl Default for MiriConfig {
@@ -78,6 +122,7 @@ impl Default for MiriConfig {
             global: GlobalConfig::default(),
             master: MasterConfig::default(),
             scroll: ScrollConfig::default(),
+            grid: GridConfig::default(),
         }
     }
 }
@@ -120,8 +165,46 @@ where
         Some(s) => match s.to_lowercase().as_str() {
             "scroll" => Ok(Mode::Scroll),
             "master" => Ok(Mode::Master),
+            "grid" => Ok(Mode::Grid),
             _ => Ok(MiriDefaults::DEFAULT_WORKSPACE_MODE),
         },
         None => Ok(MiriDefaults::DEFAULT_WORKSPACE_MODE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_settings_and_output_overrides_load_from_toml() {
+        let path = std::env::temp_dir().join(format!("miri-config-test-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"
+[global]
+default_workspace_mode = "grid"
+
+[grid]
+max_rows = 3
+fill = "columns"
+
+[grid.outputs.eDP-1]
+max_columns = 2
+"#,
+        )
+        .unwrap();
+        let config = MiriConfig::from_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        let config = config.expect("config parses");
+
+        assert_eq!(config.global.default_workspace_mode, Mode::Grid);
+        assert_eq!(config.grid.max_rows, 3);
+        assert_eq!(config.grid.max_columns, MiriDefaults::GRID_MAX_COLUMNS);
+        assert_eq!(config.grid.fill, GridFill::Columns);
+        let (name, output) = config.grid.outputs.iter().next().expect("one output override");
+        assert!(name.eq_ignore_ascii_case("eDP-1"), "output name was {:?}", name);
+        assert_eq!(output.max_columns, Some(2));
+        assert_eq!(output.max_rows, None);
     }
 }

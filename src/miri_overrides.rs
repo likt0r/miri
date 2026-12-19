@@ -103,6 +103,7 @@ pub fn handle_override(override_action: MiriOverride, action_socket: &mut Socket
 
     match mode {
         Mode::Scroll => scroll_passthrough(override_action, action_socket),
-        Mode::Master => master_override(override_action, action_socket),
+        // grid windows are moved one by one like master windows; the grid is rebuilt afterwards
+        Mode::Master | Mode::Grid => master_override(override_action, action_socket),
     }
 }
