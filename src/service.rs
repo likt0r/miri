@@ -31,6 +31,18 @@ impl CliRunner for Command {
 
 impl CliRunner for MiriAction {
     fn run(&self, action_socket: &mut Socket, event_state: &EventStreamState, service_state: &mut ServiceState) {
+        if let MiriAction::ReloadConfig = self {
+            match MiriConfig::try_load() {
+                Ok(config) => {
+                    service_state.config = config;
+                    println!("[ACTION]: ReloadConfig");
+                }
+                Err(e) => {
+                    eprintln!("[ACTION]: ReloadConfig failed, keeping the current config: {}", e);
+                }
+            }
+        }
+
         let Some(focused_workspace) = service_state.current_layout.get_focused_workspace_mut() else {
             eprintln!("No focused workspace, ignoring action {:?}", self);
             return;
@@ -49,6 +61,7 @@ impl CliRunner for MiriAction {
                 println!("[ACTION]: SetFocusedWorkspaceMode to {:?}", mode);
                 focused_workspace.mode = *mode;
             }
+            MiriAction::ReloadConfig => {}
         }
         focused_workspace.force_mode(workspace_windows, action_socket, &service_state.config);
     }

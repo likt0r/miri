@@ -69,6 +69,8 @@ pub enum MiriServiceCommand {
 pub enum MiriAction {
     CycleFocusedWorkspaceMode,
     SetFocusedWorkspaceMode { mode: Mode },
+    /// Read the config file again
+    ReloadConfig,
 }
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
@@ -147,5 +149,16 @@ mod tests {
     #[test]
     fn move_column_to_workspace_rejects_an_out_of_range_index() {
         assert!(Args::try_parse_from(["miri", "override", "move-column-to-workspace", "256"]).is_err());
+    }
+
+    #[test]
+    fn parse_reload_config_action() {
+        let args = Args::try_parse_from(["miri", "action", "reload-config"]).unwrap();
+        match args.command {
+            Command::Action {
+                action: MiriAction::ReloadConfig,
+            } => {}
+            other => panic!("expected reload-config action, got {:?}", other),
+        }
     }
 }
