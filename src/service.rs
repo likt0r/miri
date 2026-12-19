@@ -6,7 +6,7 @@ use tokio::sync::mpsc::Sender;
 
 use crate::config::MiriConfig;
 use crate::ipc::{Command, IPCMessage, IPCMessageContainer, MiriAction, MiriGet};
-use crate::layout::WorkspaceLayout;
+use crate::layout::{Arrival, WorkspaceLayout};
 use crate::miri_overrides::handle_override;
 use crate::miri_socket::MiriListener;
 use crate::niri_ipc_utils::{get_windows_on_focused_workspace, warn_if_version_mismatch};
@@ -140,6 +140,7 @@ fn handle_niri_event(
                 println!("[EVENT]: window opened");
                 current_workspace.gain_window(
                     window,
+                    Arrival::Opened,
                     &service_state.config,
                     action_socket,
                     previous_workspace.get_focused_window(),
@@ -162,7 +163,7 @@ fn handle_niri_event(
                         &service_state.config,
                         action_socket,
                     );
-                    current_workspace.gain_window(window, &service_state.config, action_socket, None);
+                    current_workspace.gain_window(window, Arrival::MovedIn, &service_state.config, action_socket, None);
                     return;
                 }
 
@@ -175,6 +176,7 @@ fn handle_niri_event(
                     match (previous_window.is_floating, window.is_floating) {
                         (true, false) => current_workspace.gain_window(
                             window,
+                            Arrival::Tiled,
                             &service_state.config,
                             action_socket,
                             previous_workspace.get_focused_window(),

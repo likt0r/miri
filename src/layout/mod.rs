@@ -5,19 +5,32 @@ pub mod next_workspace;
 pub mod scroll;
 
 use crate::{
-    config::MiriConfig,
+    config::{GridWhenFull, MiriConfig},
     layout::{
-        grid::{GridChange, arrange_grid, columns_of},
+        grid::{GridChange, GridShape, arrange_grid, columns_of},
+        next_workspace::move_to_next_workspace_if_full,
         master::{force_master_layout, handle_master_gain_window, handle_master_lose_window},
         scroll::force_scroll_layout,
     },
     service_state::{MiriWindow, MiriWorkspace, Mode},
 };
 
+/// How a window came to a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrival {
+    /// it just opened
+    Opened,
+    /// it was moved here from another workspace
+    MovedIn,
+    /// it was floating and is tiled now
+    Tiled,
+}
+
 pub trait WorkspaceLayout {
     fn gain_window(
         &self,
         new_window: &Window,
+        arrival: Arrival,
         config: &MiriConfig,
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
@@ -31,6 +44,7 @@ impl WorkspaceLayout for MiriWorkspace {
     fn gain_window(
         &self,
         new_window: &Window,
+        arrival: Arrival,
         config: &MiriConfig,
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
@@ -44,6 +58,14 @@ impl WorkspaceLayout for MiriWorkspace {
                 handle_master_gain_window(self, new_window, config, action_socket, previous_focused_window);
             }
             Mode::Grid => {
+                // only windows that just opened move on: a window moved here on purpose stays
+                let shape = GridShape::for_output(&config.grid, Some(&self.output));
+                if arrival == Arrival::Opened
+                    && shape.when_full == GridWhenFull::NextWorkspace
+                    && move_to_next_workspace_if_full(action_socket, self.id, new_window.id, shape.capacity())
+                {
+                    return;
+                }
                 arrange_grid(
                     self.id,
                     Some(&self.output),

@@ -139,8 +139,16 @@ max_columns = 3
 # "rows": fill a column top to bottom, then start the next (1 2 | 3 4 | 5 6)
 # "columns": fill the first row left to right, then the next row (1 4 | 2 5 | 3 6)
 fill = "rows"
+# "left-to-right": the first window is on the left; "right-to-left": on the right, columns are added to the left
+direction = "left-to-right"
+# Where a window that joins the grid goes: "last" (next free slot), "first" (every other window moves one slot on)
+# or "after-focused" (right after the window that had focus)
+new_window = "last"
+# When max_rows * max_columns windows are on screen: "add-column" (scroll further columns in) or "next-workspace"
+# (a newly opened window moves to the next workspace on the same monitor that has room, focus follows it)
+when_full = "add-column"
 
-# Per monitor overrides, keyed by output name as `niri msg outputs` shows it
+# Per monitor overrides (every grid setting above), keyed by output name as `niri msg outputs` shows it
 [grid.outputs.eDP-1]
 max_columns = 2
 
