@@ -77,9 +77,9 @@ impl Default for ScrollConfig {
 #[serde(rename_all = "lowercase")]
 pub enum GridFill {
     /// a column fills up to max_rows before the next column starts
-    #[default]
     Rows,
-    /// one row across max_columns columns, then the next row
+    /// one row across max_columns columns, then the next row: the second window opens beside the first
+    #[default]
     Columns,
     /// like "columns", but every second row runs back right to left
     Snake,
@@ -284,7 +284,7 @@ default_workspace_mode = "grid"
 
 [grid]
 max_rows = 3
-fill = "columns"
+fill = "rows"
 direction = "right-to-left"
 new_window = "after-focused"
 
@@ -297,7 +297,7 @@ when_full = "next-workspace"
         assert_eq!(config.global.default_workspace_mode, Mode::Grid);
         assert_eq!(config.grid.max_rows, 3);
         assert_eq!(config.grid.max_columns, MiriDefaults::GRID_MAX_COLUMNS);
-        assert_eq!(config.grid.fill, GridFill::Columns);
+        assert_eq!(config.grid.fill, GridFill::Rows);
         assert_eq!(config.grid.direction, GridDirection::RightToLeft);
         assert_eq!(config.grid.new_window, GridNewWindow::AfterFocused);
         assert_eq!(config.grid.when_full, GridWhenFull::AddColumn);
@@ -334,6 +334,12 @@ when_full = "next-workspace"
         let _ = fs::remove_file(&path);
         assert!(matches!(result.global.default_workspace_mode, Mode::Scroll));
         assert_eq!(result.master.column_width_percentage, 60.0);
+    }
+
+    #[test]
+    fn grid_fills_row_wise_by_default() {
+        // the second window opens beside the first, not below it
+        assert_eq!(GridConfig::default().fill, GridFill::Columns);
     }
 
     #[test]

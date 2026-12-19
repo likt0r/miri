@@ -149,10 +149,10 @@ max_rows = 2
 # Columns that share the screen width; windows beyond max_rows * max_columns go into
 # extra columns of the same width that scroll off screen
 max_columns = 3
-# "rows": fill a column top to bottom, then start the next (1 2 | 3 4 | 5 6)
-# "columns": fill the first row left to right, then the next row (1 4 | 2 5 | 3 6)
+# "columns" (default): fill the first row left to right, then the next row (1 4 | 2 5 | 3 6)
 # "snake": like "columns", but every second row runs back right to left (1 6 | 2 5 | 3 4)
-fill = "rows"
+# "rows": fill a column top to bottom, then start the next (1 2 | 3 4 | 5 6)
+fill = "columns"
 # "left-to-right": the first window is on the left; "right-to-left": on the right, columns are added to the left
 direction = "left-to-right"
 # Where a window that joins the grid goes: "last" (next free slot), "first" (every other window moves one slot on)
