@@ -91,9 +91,14 @@ pub enum MiriOverride {
     },
 }
 
-#[derive(Debug, Subcommand, Serialize, Deserialize)]
+#[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 pub enum MiriGet {
-    FocusedWorkspaceMode,
+    /// Get the mode of the focused workspace
+    FocusedWorkspaceMode {
+        /// Keep running and print the mode again whenever it changes
+        #[arg(long)]
+        watch: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -104,6 +109,10 @@ pub enum MiriServiceError {
 }
 
 pub fn send_command_to_miri_service(command: Command) -> Result<(), MiriServiceError> {
+    query_miri_service(command).map(|_| ())
+}
+
+pub fn query_miri_service(command: Command) -> Result<UnixStream, MiriServiceError> {
     let mut stream =
         UnixStream::connect(miri_socket_path()).map_err(|e| MiriServiceError::ConnectionFailed(e.to_string()))?;
 
@@ -115,12 +124,34 @@ pub fn send_command_to_miri_service(command: Command) -> Result<(), MiriServiceE
         .write_all(json_with_newline.as_bytes())
         .map_err(|e| MiriServiceError::SendFailed(e.to_string()))?;
 
-    Ok(())
+    Ok(stream)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_get_focused_workspace_mode() {
+        let args = Args::try_parse_from(["miri", "get", "focused-workspace-mode"]).unwrap();
+        match args.command {
+            Command::Get {
+                get: MiriGet::FocusedWorkspaceMode { watch },
+            } => assert!(!watch),
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn parses_get_focused_workspace_mode_watch() {
+        let args = Args::try_parse_from(["miri", "get", "focused-workspace-mode", "--watch"]).unwrap();
+        match args.command {
+            Command::Get {
+                get: MiriGet::FocusedWorkspaceMode { watch },
+            } => assert!(watch),
+            _ => panic!("unexpected command"),
+        }
+    }
 
     fn parse_move_column_to_workspace(reference: &str) -> WorkspaceReferenceArg {
         let args = Args::try_parse_from(["miri", "override", "move-column-to-workspace", reference])

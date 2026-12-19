@@ -66,6 +66,16 @@ Mod+M { spawn "miri" "action" "set-focused-workspace-mode" "master"; }
 Mod+G { spawn "miri" "action" "set-focused-workspace-mode" "grid"; }
 Mod+C { spawn "miri" "action" "cycle-focused-workspace-mode"; }
 ```
+## Current workspace mode
+To query the mode of the focused workspace:
+```sh
+miri get focused-workspace-mode
+```
+For a status bar, `--watch` prints the current mode immediately and then a new line whenever it changes:
+```sh
+miri get focused-workspace-mode --watch
+```
+
 ## Overrides setup
 > [!IMPORTANT]
 > Skip this section if you only use the miri CLI. Required if you're using the miri service

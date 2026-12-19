@@ -2,6 +2,7 @@ use clap::ValueEnum;
 use niri_ipc::state::EventStreamState;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{config::MiriConfig, niri_ipc_utils::get_focused_window};
 
@@ -10,6 +11,8 @@ pub struct ServiceState {
     pub current_layout: Layout,
     pub config: MiriConfig,
     pub first_niri_event_received: bool,
+    pub mode_watchers: Vec<UnboundedSender<String>>,
+    pub last_watched_mode: Option<String>,
 }
 
 impl ServiceState {
@@ -19,6 +22,8 @@ impl ServiceState {
             current_layout: Layout::new(config.global.default_workspace_mode),
             config,
             first_niri_event_received: false,
+            mode_watchers: Vec::new(),
+            last_watched_mode: None,
         }
     }
 

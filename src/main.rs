@@ -1,13 +1,48 @@
 use clap::Parser;
 use miri::{
-    ipc::{Args, Command, MiriAction, MiriGet, MiriOverride, MiriServiceCommand, send_command_to_miri_service},
+    ipc::{
+        Args, Command, MiriAction, MiriGet, MiriOverride, MiriServiceCommand, query_miri_service,
+        send_command_to_miri_service,
+    },
     miri_overrides,
     service::main_service,
 };
 use niri_ipc::socket::Socket;
+use std::io::{BufRead, BufReader, Write};
 
 trait CliRunner {
     async fn run(&self, niri_ipc: Socket);
+}
+
+async fn query_miri_get(get: &MiriGet) {
+    let stream = match query_miri_service(Command::Get { get: get.clone() }) {
+        Ok(stream) => stream,
+        Err(_) => {
+            eprintln!("miri service is not running");
+            std::process::exit(1);
+        }
+    };
+
+    let mut reader = BufReader::new(stream);
+    let mut stdout = std::io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Err(e) = stdout.write_all(line.as_bytes()) {
+                    eprintln!("Failed to write to stdout: {}", e);
+                    break;
+                }
+                let _ = stdout.flush();
+            }
+            Err(e) => {
+                eprintln!("Failed to read from miri service: {}", e);
+                break;
+            }
+        }
+    }
 }
 
 impl CliRunner for MiriAction {
@@ -37,14 +72,7 @@ impl CliRunner for MiriAction {
 
 impl CliRunner for MiriGet {
     async fn run(&self, mut _niri_ipc: Socket) {
-        match self {
-            MiriGet::FocusedWorkspaceMode => {
-                send_command_to_miri_service(Command::Get {
-                    get: MiriGet::FocusedWorkspaceMode,
-                })
-                .expect("Get commands require the miri service to be running. Run `miri service start` or setup the systemd user service");
-            }
-        }
+        query_miri_get(self).await;
     }
 }
 
@@ -77,6 +105,10 @@ impl CliRunner for Command {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    if let Command::Get { get } = &args.command {
+        query_miri_get(get).await;
+        return;
+    }
     let niri_ipc_socket =
         Socket::connect().expect("Failed to connect to niri ipc. Make sure you're using this inside a niri session");
     args.command.run(niri_ipc_socket).await;

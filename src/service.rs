@@ -2,26 +2,40 @@ use niri_ipc::Event;
 use niri_ipc::state::{EventStreamState, EventStreamStatePart};
 use niri_ipc::{Request, socket::Socket};
 
-use tokio::sync::mpsc::Sender;
+use tokio::io::{AsyncWriteExt, WriteHalf};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::config::MiriConfig;
 use crate::ipc::{Command, IPCMessage, IPCMessageContainer, MiriAction, MiriGet};
 use crate::layout::{Arrival, WorkspaceLayout};
 use crate::miri_overrides::handle_override;
-use crate::miri_socket::MiriListener;
+use crate::miri_socket::{MiriListener, MiriSocket};
 use crate::niri_ipc_utils::{get_windows_on_focused_workspace, warn_if_version_mismatch};
 use crate::niri_socket::NiriSocket;
 use crate::service_state::{ServiceState, copy_event_state_to_layout};
 trait CliRunner {
-    fn run(&self, action_socket: &mut Socket, event_state: &EventStreamState, service_state: &mut ServiceState);
+    fn run(
+        &self,
+        action_socket: &mut Socket,
+        event_state: &EventStreamState,
+        service_state: &mut ServiceState,
+        reply: Option<UnboundedSender<String>>,
+    );
 }
 
 impl CliRunner for Command {
-    fn run(&self, action_socket: &mut Socket, event_state: &EventStreamState, service_state: &mut ServiceState) {
+    fn run(
+        &self,
+        action_socket: &mut Socket,
+        event_state: &EventStreamState,
+        service_state: &mut ServiceState,
+        reply: Option<UnboundedSender<String>>,
+    ) {
         match self {
             Command::Service { service_command: _ } => {}
-            Command::Action { action } => action.run(action_socket, event_state, service_state),
-            Command::Get { get } => get.run(action_socket, event_state, service_state),
+            Command::Action { action } => action.run(action_socket, event_state, service_state, reply),
+            Command::Get { get } => get.run(action_socket, event_state, service_state, reply),
             Command::Override { override_action } => {
                 handle_override(override_action.clone(), action_socket, service_state)
             }
@@ -30,7 +44,13 @@ impl CliRunner for Command {
 }
 
 impl CliRunner for MiriAction {
-    fn run(&self, action_socket: &mut Socket, event_state: &EventStreamState, service_state: &mut ServiceState) {
+    fn run(
+        &self,
+        action_socket: &mut Socket,
+        event_state: &EventStreamState,
+        service_state: &mut ServiceState,
+        _reply: Option<UnboundedSender<String>>,
+    ) {
         if let MiriAction::ReloadConfig = self {
             match MiriConfig::try_load() {
                 Ok(config) => {
@@ -68,37 +88,109 @@ impl CliRunner for MiriAction {
 }
 
 impl CliRunner for MiriGet {
-    fn run(&self, _action_socket: &mut Socket, _event_state: &EventStreamState, _service_state: &mut ServiceState) {
+    fn run(
+        &self,
+        _action_socket: &mut Socket,
+        _event_state: &EventStreamState,
+        service_state: &mut ServiceState,
+        reply: Option<UnboundedSender<String>>,
+    ) {
         match self {
-            MiriGet::FocusedWorkspaceMode => {
+            MiriGet::FocusedWorkspaceMode { watch } => {
                 println!("[GET]: FocusedWorkspaceMode");
+                let mode = focused_mode(service_state);
+                let Some(reply) = reply else {
+                    eprintln!("Get command did not include a reply channel");
+                    return;
+                };
+                if *watch {
+                    if reply.send(mode.clone()).is_ok() {
+                        service_state.last_watched_mode = Some(mode);
+                        service_state.mode_watchers.push(reply);
+                    }
+                } else {
+                    let _ = reply.send(mode);
+                }
             }
         }
     }
 }
 
+fn focused_mode(service_state: &ServiceState) -> String {
+    service_state
+        .current_layout
+        .workspaces
+        .values()
+        .find(|workspace| workspace.is_focused)
+        .map(|workspace| workspace.mode.as_str().to_string())
+        .unwrap_or_default()
+}
+
+fn broadcast_mode_change(
+    new_mode: &str,
+    last_watched_mode: &mut Option<String>,
+    watchers: &mut Vec<UnboundedSender<String>>,
+) {
+    if last_watched_mode.as_deref() == Some(new_mode) {
+        return;
+    }
+
+    watchers.retain(|watcher| watcher.send(new_mode.to_string()).is_ok());
+    *last_watched_mode = Some(new_mode.to_string());
+}
+
 enum MiriEvent {
-    CliCommand(Command),
+    CliCommand(Command, Option<UnboundedSender<String>>),
     NiriEvent(niri_ipc::Event),
     // i can easily add other event listeners here such as mouse, keyboard, etc. these would be part of THIS process
+}
+
+async fn write_replies(mut writer: WriteHalf<UnixStream>, mut rx: UnboundedReceiver<String>) {
+    while let Some(reply) = rx.recv().await {
+        if let Err(e) = writer.write_all(format!("{}\n", reply).as_bytes()).await {
+            eprintln!("Failed to write reply to miri socket: {}", e);
+            break;
+        }
+        if let Err(e) = writer.flush().await {
+            eprintln!("Failed to flush reply to miri socket: {}", e);
+            break;
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+async fn handle_cli_connection(mut socket: MiriSocket, tx: Sender<MiriEvent>) {
+    while let Some(line) = socket.read().await {
+        match serde_json::from_str::<IPCMessageContainer>(&line) {
+            Ok(container) => {
+                let IPCMessage::CliExecute(command) = container.message;
+                let reply_tx = if matches!(&command, Command::Get { .. }) {
+                    let Some(writer) = socket.take_writer() else {
+                        eprintln!("Miri socket write half was already taken");
+                        continue;
+                    };
+                    let (reply_tx, reply_rx) = unbounded_channel::<String>();
+                    tokio::spawn(write_replies(writer, reply_rx));
+                    Some(reply_tx)
+                } else {
+                    None
+                };
+                if let Err(e) = tx.send(MiriEvent::CliCommand(command, reply_tx)).await {
+                    eprintln!("Failed to send command to main loop: {}", e);
+                }
+            }
+            Err(e) => eprintln!("Failed to parse message '{}': {}", line.trim(), e),
+        }
+    }
 }
 
 async fn run_cli_listener(tx: Sender<MiriEvent>) {
     let listener = MiriListener::bind().await;
 
     loop {
-        let mut socket = listener.accept().await;
-        while let Some(line) = socket.read().await {
-            match serde_json::from_str::<IPCMessageContainer>(&line) {
-                Ok(container) => {
-                    let IPCMessage::CliExecute(command) = container.message;
-                    if let Err(e) = tx.send(MiriEvent::CliCommand(command)).await {
-                        eprintln!("Failed to send command to main loop: {}", e);
-                    }
-                }
-                Err(e) => eprintln!("Failed to parse message '{}': {}", line.trim(), e),
-            }
-        }
+        let socket = listener.accept().await;
+        let tx = tx.clone();
+        tokio::spawn(handle_cli_connection(socket, tx));
     }
 }
 
@@ -247,12 +339,58 @@ pub async fn main_service() {
 
     while let Some(event) = rx.recv().await {
         match event {
-            MiriEvent::CliCommand(command) => {
-                command.run(&mut action_socket, &event_state, &mut service_state);
+            MiriEvent::CliCommand(command, reply) => {
+                command.run(&mut action_socket, &event_state, &mut service_state, reply);
             }
             MiriEvent::NiriEvent(event) => {
                 handle_niri_event(event, &mut event_state, &mut service_state, &mut action_socket)
             }
         }
+
+        let mode = focused_mode(&service_state);
+        broadcast_mode_change(
+            &mode,
+            &mut service_state.last_watched_mode,
+            &mut service_state.mode_watchers,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcasts_mode_changes_without_duplicates() {
+        let (tx1, mut rx1) = unbounded_channel();
+        let (tx2, mut rx2) = unbounded_channel();
+        let mut watchers = vec![tx1, tx2];
+        let mut last_mode = None;
+
+        broadcast_mode_change("scroll", &mut last_mode, &mut watchers);
+
+        assert_eq!(last_mode.as_deref(), Some("scroll"));
+        assert_eq!(rx1.try_recv(), Ok("scroll".to_string()));
+        assert_eq!(rx2.try_recv(), Ok("scroll".to_string()));
+
+        broadcast_mode_change("scroll", &mut last_mode, &mut watchers);
+
+        assert!(rx1.try_recv().is_err());
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn removes_closed_watchers() {
+        let (tx1, rx1) = unbounded_channel();
+        let (tx2, mut rx2) = unbounded_channel();
+        drop(rx1);
+        let mut watchers = vec![tx1, tx2];
+        let mut last_mode = Some("scroll".to_string());
+
+        broadcast_mode_change("master", &mut last_mode, &mut watchers);
+
+        assert_eq!(watchers.len(), 1);
+        assert_eq!(rx2.try_recv(), Ok("master".to_string()));
+        assert_eq!(last_mode.as_deref(), Some("master"));
     }
 }
