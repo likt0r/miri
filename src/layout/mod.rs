@@ -8,8 +8,8 @@ use crate::{
     config::{GridWhenFull, MiriConfig},
     layout::{
         grid::{GridChange, GridShape, arrange_grid, columns_of},
-        next_workspace::move_to_next_workspace_if_full,
         master::{force_master_layout, handle_master_gain_window, handle_master_lose_window},
+        next_workspace::move_to_next_workspace_if_full,
         scroll::force_scroll_layout,
     },
     service_state::{MiriWindow, MiriWorkspace, Mode},
@@ -89,9 +89,7 @@ impl WorkspaceLayout for MiriWorkspace {
             Mode::Grid => {
                 // niri closes the gap by moving the windows below up, which scrambles a row-wise fill order;
                 // the order from before is the one to keep
-                let before = before
-                    .filter(|before| before.id == self.id)
-                    .map(columns_of);
+                let before = before.filter(|before| before.id == self.id).map(columns_of);
                 arrange_grid(
                     self.id,
                     self.output.as_deref(),
@@ -108,7 +106,13 @@ impl WorkspaceLayout for MiriWorkspace {
     fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig) {
         match self.mode {
             Mode::Master => force_master_layout(windows, socket, config),
-            Mode::Grid => arrange_grid(self.id, self.output.as_deref(), GridChange::Rearrange, &config.grid, socket),
+            Mode::Grid => arrange_grid(
+                self.id,
+                self.output.as_deref(),
+                GridChange::Rearrange,
+                &config.grid,
+                socket,
+            ),
             Mode::Scroll => {
                 if config.scroll.spread_windows_on_enter {
                     force_scroll_layout(windows, socket, config.scroll.column_width_percentage);

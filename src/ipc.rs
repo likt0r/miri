@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand };
+use clap::{Parser, Subcommand};
 use niri_ipc::WorkspaceReferenceArg;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -68,7 +68,9 @@ pub enum MiriServiceCommand {
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 pub enum MiriAction {
     CycleFocusedWorkspaceMode,
-    SetFocusedWorkspaceMode { mode: Mode },
+    SetFocusedWorkspaceMode {
+        mode: Mode,
+    },
     /// Read the config file again
     ReloadConfig,
 }

@@ -104,9 +104,15 @@ impl GridShape {
             GridFill::Rows => (0, column, row),
             GridFill::Columns if column < self.max_columns => (0, row, column),
             GridFill::Columns => (1, column, row),
-            GridFill::Snake if column < self.max_columns => {
-                (0, row, if row % 2 == 0 { column } else { self.max_columns - 1 - column })
-            }
+            GridFill::Snake if column < self.max_columns => (
+                0,
+                row,
+                if row % 2 == 0 {
+                    column
+                } else {
+                    self.max_columns - 1 - column
+                },
+            ),
             GridFill::Snake => (1, column, row),
         }
     }
@@ -193,6 +199,31 @@ pub fn next_step(current: &Columns, target: &Columns) -> Option<(u64, Direction)
     None
 }
 
+/// True when no window sits in a slot the grid would not choose for it, i.e. `current` already is a
+/// valid grid arrangement. A drift (e.g. a fullscreen round trip) breaks this.
+fn is_grid_conforming(shape: &GridShape, current: &Columns) -> bool {
+    let target = shape.physical_target(&shape.fill_order(&shape.oriented(current)));
+    next_step(current, &target).is_none()
+}
+
+/// The fill order from before a change, filtered to the windows still on the workspace, with
+/// windows miri had not seen yet going last.
+fn order_from_before(shape: &GridShape, before: &Columns, current: &Columns) -> Vec<u64> {
+    let present = |id: &u64| current.iter().flatten().any(|other| other == id);
+    let mut order: Vec<u64> = shape
+        .fill_order(&shape.oriented(before))
+        .into_iter()
+        .filter(present)
+        .collect();
+    // windows miri had not seen yet go last, in the order they appear
+    for id in shape.fill_order(&shape.oriented(current)) {
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    order
+}
+
 /// Tiled columns of a workspace as miri last saw it.
 pub fn columns_of(workspace: &MiriWorkspace) -> Columns {
     let mut positioned: Vec<((usize, usize), u64)> = workspace
@@ -248,6 +279,18 @@ pub enum GridChange<'a> {
     Lost { before: Option<&'a Columns> },
     /// rebuild the grid from the current order
     Rearrange,
+    /// rebuild the grid only while its columns deviate from the grid; when they already match,
+    /// widths and focus are left alone so reacting to our own rearrangement does not loop.
+    /// `before` are the columns as they were before the drift: a drift (e.g. a fullscreen round
+    /// trip) scrambles the physical slots, so the order read from the live layout alone can swap
+    /// windows between rows. `trust_before` marks the burst as a fullscreen cycle: then the order
+    /// from before wins even for a layout that still looks like a grid, because niri may have
+    /// restored it with the rows swapped. Without it, `before` is only used while the live layout
+    /// is not a valid grid, so a manual reordering by the user is not undone.
+    Reconcile {
+        before: Option<&'a Columns>,
+        trust_before: bool,
+    },
 }
 
 /// The order to lay the windows out in: read from `before` (the workspace before it lost a window) when given,
@@ -279,22 +322,14 @@ pub fn arrange_order(shape: &GridShape, current: &Columns, change: &GridChange) 
             }
             order
         }
-        GridChange::Lost { before: Some(before) } => {
-            let present = |id: &u64| current.iter().flatten().any(|other| other == id);
-            let mut order: Vec<u64> = shape
-                .fill_order(&shape.oriented(before))
-                .into_iter()
-                .filter(present)
-                .collect();
-            // windows miri had not seen yet go last, in the order they appear
-            for id in shape.fill_order(&shape.oriented(current)) {
-                if !order.contains(&id) {
-                    order.push(id);
-                }
-            }
-            order
+        GridChange::Lost { before: Some(before) } => order_from_before(shape, before, current),
+        GridChange::Reconcile {
+            before: Some(before),
+            trust_before,
+        } if *trust_before || !is_grid_conforming(shape, current) => order_from_before(shape, before, current),
+        GridChange::Lost { before: None } | GridChange::Rearrange | GridChange::Reconcile { .. } => {
+            shape.fill_order(&shape.oriented(current))
         }
-        GridChange::Lost { before: None } | GridChange::Rearrange => shape.fill_order(&shape.oriented(current)),
     }
 }
 
@@ -319,10 +354,12 @@ pub fn arrange_grid(
 
     // every step moves a window by at most one column, so this bound is generous
     let mut current = columns;
+    let mut moved = false;
     for _ in 0..(4 * window_count * window_count + 16) {
         let Some((id, direction)) = next_step(&current, &target) else {
             break;
         };
+        moved = true;
         let action = match direction {
             Direction::Left => Action::ConsumeOrExpelWindowLeft { id: Some(id) },
             Direction::Right => Action::ConsumeOrExpelWindowRight { id: Some(id) },
@@ -338,6 +375,11 @@ pub fn arrange_grid(
             "[grid]: gave up arranging workspace {}: {:?} != {:?}",
             workspace_id, current, target
         );
+    }
+    // a reconcile that found nothing to move leaves the workspace untouched: this is what stops the
+    // layout events our own rearrangement triggers from bouncing back into another arrangement
+    if matches!(change, GridChange::Reconcile { .. }) && !moved {
+        return;
     }
 
     let width = shape.column_width_percentage(target.len());
@@ -581,7 +623,14 @@ mod tests {
                                         window: permutation[count - 1],
                                         focused_before: Some(permutation[0]),
                                     };
-                                    for change in [gained, GridChange::Rearrange] {
+                                    for change in [
+                                        gained,
+                                        GridChange::Rearrange,
+                                        GridChange::Reconcile {
+                                            before: None,
+                                            trust_before: false,
+                                        },
+                                    ] {
                                         let target = grid.physical_target(&arrange_order(&grid, &current, &change));
                                         let (arranged, _) = arrange_simulated(current.clone(), &target);
                                         assert_eq!(
@@ -633,6 +682,80 @@ mod tests {
         let current = vec![vec![1, 4], vec![2], vec![3]];
         let target = grid.physical_target(&arrange_order(&grid, &current, &GridChange::Rearrange));
         assert_eq!(arrange_simulated(current, &target).1, 0);
+    }
+
+    #[test]
+    fn a_reconcile_pulls_a_fullscreen_leftover_back_into_the_grid() {
+        // snake, 2x2: the grid is [1] [2/3]; window 3 round-tripped fullscreen and stayed in a
+        // column of its own on the right, like niri leaves it after `fullscreen-window`
+        let grid = shape(2, 2, GridFill::Snake);
+        let current = vec![vec![1], vec![2], vec![3]];
+        assert!(next_step(&current, &grid.physical_target(&[1, 2, 3])).is_some());
+        let change = GridChange::Reconcile {
+            before: None,
+            trust_before: false,
+        };
+        let target = grid.physical_target(&arrange_order(&grid, &current, &change));
+        assert_eq!(target, vec![vec![1], vec![2, 3]]);
+        assert_eq!(arrange_simulated(current, &target).0, target);
+        // once arranged, a reconcile finds nothing left to do
+        let arranged = arrange_simulated(target.clone(), &target).0;
+        assert_eq!(arrange_simulated(arranged.clone(), &target).1, 0);
+    }
+
+    #[test]
+    fn a_reconcile_keeps_the_order_from_before_the_drift() {
+        // snake, 2x2: the grid was [1/4] [2/3]; window 2 round-tripped fullscreen and niri
+        // left the columns as [1/4] [3] [2]. Read from the live layout alone, the order would
+        // be 1,3,4,2 and swap windows 2 and 3 between the rows.
+        let grid = shape(2, 2, GridFill::Snake);
+        let live = vec![vec![1, 4], vec![3], vec![2]];
+        let before = vec![vec![1, 4], vec![2, 3]];
+        assert!(!is_grid_conforming(&grid, &live));
+        let change = GridChange::Reconcile {
+            before: Some(&before),
+            trust_before: false,
+        };
+        let target = grid.physical_target(&arrange_order(&grid, &live, &change));
+        assert_eq!(target, before);
+        assert_eq!(arrange_simulated(live, &target).0, target);
+    }
+
+    #[test]
+    fn a_reconcile_of_an_arranged_grid_ignores_a_stale_order() {
+        // the layout events of our own rearrangement arrive after it succeeded: the live layout
+        // is a valid grid again, so a drift order from before must not reshuffle anything
+        let grid = shape(2, 2, GridFill::Snake);
+        let arranged = vec![vec![1, 4], vec![2, 3]];
+        let stale = vec![vec![1, 4], vec![3], vec![2]];
+        assert!(is_grid_conforming(&grid, &arranged));
+        let change = GridChange::Reconcile {
+            before: Some(&stale),
+            trust_before: false,
+        };
+        let target = grid.physical_target(&arrange_order(&grid, &arranged, &change));
+        assert_eq!(target, arranged);
+    }
+
+    #[test]
+    fn a_trusted_reconcile_fixes_rows_a_fullscreen_exit_left_swapped() {
+        // snake, 2x2: the grid was [1/4] [2/3]; window 3 round-tripped fullscreen and niri
+        // restored the column as [3/2] — a valid grid, but with the rows swapped against the
+        // order from before. A fullscreen cycle trusts that order, so the swap is undone.
+        let grid = shape(2, 2, GridFill::Snake);
+        let live = vec![vec![1, 4], vec![3, 2]];
+        let before = vec![vec![1, 4], vec![2, 3]];
+        assert!(is_grid_conforming(&grid, &live));
+        let change = GridChange::Reconcile {
+            before: Some(&before),
+            trust_before: true,
+        };
+        let target = grid.physical_target(&arrange_order(&grid, &live, &change));
+        assert_eq!(target, before);
+        assert_eq!(arrange_simulated(live, &target).0, target);
+        // once the rows are fixed, re-checking with the same order changes nothing
+        let arranged = arrange_simulated(target.clone(), &target).0;
+        assert_eq!(arrange_simulated(arranged.clone(), &target).1, 0);
     }
 
     #[test]

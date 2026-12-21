@@ -61,6 +61,27 @@ pub fn get_windows_on_focused_workspace(event_state: &EventStreamState) -> Optio
     Some(workspace_windows)
 }
 
+/// True while one of the workspace's tiled windows covers clearly more width than all the others.
+///
+/// niri does not report a fullscreen flag, but a fullscreened window tiles the whole output while
+/// grid columns only share it, so a window much wider than the next-widest one is fullscreen.
+pub fn has_fullscreen_window(socket: &mut Socket, workspace_id: u64) -> bool {
+    let Ok(Ok(Response::Windows(windows))) = socket.send(Request::Windows) else {
+        return false;
+    };
+    let mut widths: Vec<f64> = windows
+        .iter()
+        .filter(|window| window.workspace_id == Some(workspace_id) && !window.is_floating)
+        .filter_map(|window| window.layout.pos_in_scrolling_layout.map(|_| window.layout.tile_size.0))
+        .collect();
+    widths.sort_by(|a, b| b.total_cmp(a));
+    match widths.split_first() {
+        // a lone window cannot have drifted into a wrong arrangement worth fixing
+        None => false,
+        Some((widest, rest)) => rest.first().is_none_or(|second| *widest > 1.5 * *second),
+    }
+}
+
 pub fn get_focused_window_id(action_socket: &mut Socket) -> Option<u64> {
     let reply = action_socket.send(Request::FocusedWindow).ok()?;
     let response = reply.ok()?;

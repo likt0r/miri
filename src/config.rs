@@ -263,7 +263,10 @@ mod tests {
 
     #[test]
     fn mode_cycle_loads_from_toml() {
-        let config = load_toml("mode-cycle", "[global]\nmode_cycle = [\"Master\", \"bogus\", \"scroll\", \"master\"]\n");
+        let config = load_toml(
+            "mode-cycle",
+            "[global]\nmode_cycle = [\"Master\", \"bogus\", \"scroll\", \"master\"]\n",
+        );
         assert_eq!(config.global.mode_cycle, vec![Mode::Master, Mode::Scroll]);
     }
 
@@ -271,7 +274,10 @@ mod tests {
     fn mode_cycle_defaults_to_every_mode() {
         let config = load_toml("mode-cycle-default", "[global]\nmode_cycle = []\n");
         assert_eq!(config.global.mode_cycle, MiriDefaults::MODE_CYCLE.to_vec());
-        assert_eq!(MiriConfig::default().global.mode_cycle, MiriDefaults::MODE_CYCLE.to_vec());
+        assert_eq!(
+            MiriConfig::default().global.mode_cycle,
+            MiriDefaults::MODE_CYCLE.to_vec()
+        );
     }
 
     #[test]
@@ -307,7 +313,6 @@ when_full = "next-workspace"
         assert_eq!(output.max_rows, None);
         assert_eq!(output.when_full, Some(GridWhenFull::NextWorkspace));
     }
-
 
     fn temp_config_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("miri-config-test-{}-{}.toml", name, std::process::id()))
