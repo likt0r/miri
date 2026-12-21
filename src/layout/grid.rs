@@ -17,6 +17,8 @@
 //! (the remaining windows move up) or were moved around by hand. Every step is a `consume-or-expel` action on a
 //! window id, which needs no focus change.
 
+use std::time::Duration;
+
 use niri_ipc::{Action, Request, Response, SizeChange, socket::Socket};
 use serde::{Deserialize, Serialize};
 
@@ -403,13 +405,23 @@ pub fn arrange_grid(
         // Only on the focused workspace, focusing a window elsewhere would switch workspaces.
         let focused_column = target.iter().position(|column| column.contains(&focused));
         if target.len() <= shape.max_columns && focused_column.is_some_and(|column| column > 0) {
-            send_action(socket, Action::FocusWindow { id: target[0][0] });
-            send_action(socket, Action::FocusWindow { id: focused });
+            // Niri animates the layout changes the steps above just made, and a focus action evaluated
+            // against geometry mid-animation leaves the view on the stale scroll offset. Wait for niri to
+            // settle before scrolling back, and leave focus alone if the user grabbed it in the meantime.
+            std::thread::sleep(SCROLL_SETTLE);
+            if focused_window_id(socket) == Some(focused) {
+                send_action(socket, Action::FocusWindow { id: target[0][0] });
+                send_action(socket, Action::FocusWindow { id: focused });
+            }
         } else if focused_window_id(socket) != Some(focused) {
             send_action(socket, Action::FocusWindow { id: focused });
         }
     }
 }
+
+/// How long to wait for niri to finish animating layout changes before scrolling the view back
+/// after an arrangement, see the scroll-back trick in [`arrange_grid`].
+const SCROLL_SETTLE: Duration = Duration::from_millis(350);
 
 #[cfg(test)]
 mod tests {
