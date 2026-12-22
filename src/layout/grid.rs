@@ -7,7 +7,7 @@
 //! ```text
 //! rows:    [1/2] [3/4] [5/6] [7/8] ...   a column fills up before the next one starts
 //! columns: [1/4] [2/5] [3/6] [7/8] ...   one row across all columns, then the next row
-//! snake:   [1/6] [2/5] [3/4] [7/8] ...   every second row runs right to left
+//! snake:   [1/6] [2/5] [3/4] [7/8] ...   every row after the first runs right to left
 //! ```
 //!
 //! `direction` mirrors the columns on screen: right-to-left puts the first window on the right and adds further
@@ -97,7 +97,8 @@ impl GridShape {
                 if index < screen {
                     let row = index / self.max_columns;
                     let k = index % self.max_columns;
-                    let column = if row % 2 == 0 { k } else { self.max_columns - 1 - k };
+                    // the first row runs left to right, every row after it back right to left
+                    let column = if row == 0 { k } else { self.max_columns - 1 - k };
                     (column, row)
                 } else {
                     let overflow = index - screen;
@@ -116,7 +117,7 @@ impl GridShape {
             GridFill::Snake if column < self.max_columns => (
                 0,
                 row,
-                if row % 2 == 0 {
+                if row == 0 {
                     column
                 } else {
                     self.max_columns - 1 - column
@@ -626,7 +627,8 @@ mod tests {
     #[test]
     fn add_row_grows_the_grid_downward_instead_of_off_screen() {
         // snake 2x2 with when_full = "add-row": the fifth window opens a third row instead of a
-        // column that scrolls off screen; the windows just get shorter
+        // column that scrolls off screen; the new row runs back right to left like the second, so
+        // the window sits under the one on the right; the windows just get shorter
         let mut grid = shape(2, 2, GridFill::Snake);
         grid.when_full = GridWhenFull::AddRow;
         let grown = grid.grown_to_fit(5, grid.when_full);
@@ -643,17 +645,31 @@ mod tests {
         let order = arrange_order(&grown, &current, &change);
         assert_eq!(order, vec![1, 2, 3, 4, 5]);
         let target = grown.physical_target(&order);
-        assert_eq!(target, vec![vec![1, 4, 5], vec![2, 3]]);
+        assert_eq!(target, vec![vec![1, 4], vec![2, 3, 5]]);
         assert_eq!(arrange_simulated(current, &target).0, target);
+    }
+
+    #[test]
+    fn snake_rows_after_the_first_all_run_back_right_to_left() {
+        // every row after the first continues right to left, also a third one
+        let grid = shape(3, 2, GridFill::Snake);
+        let target = grid.target(&(1..=6).collect::<Vec<u64>>());
+        assert_eq!(target, vec![vec![1, 4, 6], vec![2, 3, 5]]);
+        // with a half-filled third row the window sits on the right, under the one before it
+        let grid = shape(3, 2, GridFill::Snake);
+        assert_eq!(
+            grid.target(&(1..=5).collect::<Vec<u64>>()),
+            vec![vec![1, 4], vec![2, 3, 5]]
+        );
     }
 
     #[test]
     fn add_row_shrinks_back_when_a_window_closes() {
         let mut grid = shape(2, 2, GridFill::Snake);
         grid.when_full = GridWhenFull::AddRow;
-        // three rows were grown for the fifth window; it closed
-        let before = vec![vec![1, 4, 5], vec![2, 3]];
-        let current = vec![vec![1, 4, 5], vec![2]];
+        // a third row was grown for the fifth window; it closed
+        let before = vec![vec![1, 4], vec![2, 3, 5]];
+        let current = vec![vec![1, 4], vec![2, 5]];
         assert_eq!(grid.grown_to_fit(4, grid.when_full), grid, "four windows fit 2x2 again");
         let change = GridChange::Lost { before: Some(&before) };
         let order = arrange_order(&grid, &current, &change);

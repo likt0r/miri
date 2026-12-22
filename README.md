@@ -150,7 +150,7 @@ max_rows = 2
 # extra columns of the same width that scroll off screen
 max_columns = 3
 # "columns" (default): fill the first row left to right, then the next row (1 4 | 2 5 | 3 6)
-# "snake": like "columns", but every second row runs back right to left (1 6 | 2 5 | 3 4)
+# "snake": like "columns", but every row after the first runs back right to left (1 6 | 2 5 | 3 4)
 # "rows": fill a column top to bottom, then start the next (1 2 | 3 4 | 5 6)
 fill = "columns"
 # "left-to-right": the first window is on the left; "right-to-left": on the right, columns are added to the left
