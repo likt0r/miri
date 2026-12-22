@@ -158,9 +158,12 @@ direction = "left-to-right"
 # Where a window that joins the grid goes: "last" (next free slot), "first" (every other window moves one slot on)
 # or "after-focused" (right after the window that had focus)
 new_window = "last"
-# When max_rows * max_columns windows are on screen: "add-column" (scroll further columns in) or "next-workspace"
+# When a newly opened window does not fit: "add-column" (scroll further columns in) or "next-workspace"
 # (a newly opened window moves to the next workspace on the same monitor that has room, focus follows it)
 when_full = "add-column"
+# Same choice for windows moved onto a full grid; defaults to "add-column" so manual moves do not
+# spring away to another workspace unless asked to
+when_full_on_move = "add-column"
 
 # Per monitor overrides (every grid setting above), keyed by output name as `niri msg outputs` shows it
 [grid.outputs.eDP-1]

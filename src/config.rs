@@ -109,7 +109,7 @@ pub enum GridNewWindow {
     AfterFocused,
 }
 
-/// What happens to a newly opened window when the grid already holds max_rows * max_columns windows
+/// What happens to a window when the grid it ends up on already holds max_rows * max_columns windows
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GridWhenFull {
@@ -128,7 +128,11 @@ pub struct GridConfig {
     pub fill: GridFill,
     pub direction: GridDirection,
     pub new_window: GridNewWindow,
+    /// what happens to a newly opened window on a full grid
     pub when_full: GridWhenFull,
+    /// what happens to a window moved onto a full grid; defaults to growing the grid like
+    /// `when_full = "add-column"`, so manual moves do not spring away unless asked to
+    pub when_full_on_move: GridWhenFull,
     /// per-output overrides, keyed by output name (e.g. "eDP-1")
     pub outputs: HashMap<String, GridOutputConfig>,
 }
@@ -142,6 +146,7 @@ impl Default for GridConfig {
             direction: GridDirection::default(),
             new_window: GridNewWindow::default(),
             when_full: GridWhenFull::default(),
+            when_full_on_move: GridWhenFull::AddColumn,
             outputs: HashMap::new(),
         }
     }
@@ -156,6 +161,7 @@ pub struct GridOutputConfig {
     pub direction: Option<GridDirection>,
     pub new_window: Option<GridNewWindow>,
     pub when_full: Option<GridWhenFull>,
+    pub when_full_on_move: Option<GridWhenFull>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +299,7 @@ max_rows = 3
 fill = "rows"
 direction = "right-to-left"
 new_window = "after-focused"
+when_full_on_move = "next-workspace"
 
 [grid.outputs.eDP-1]
 max_columns = 2
@@ -307,11 +314,13 @@ when_full = "next-workspace"
         assert_eq!(config.grid.direction, GridDirection::RightToLeft);
         assert_eq!(config.grid.new_window, GridNewWindow::AfterFocused);
         assert_eq!(config.grid.when_full, GridWhenFull::AddColumn);
+        assert_eq!(config.grid.when_full_on_move, GridWhenFull::NextWorkspace);
         let (name, output) = config.grid.outputs.iter().next().expect("one output override");
         assert!(name.eq_ignore_ascii_case("eDP-1"), "output name was {:?}", name);
         assert_eq!(output.max_columns, Some(2));
         assert_eq!(output.max_rows, None);
         assert_eq!(output.when_full, Some(GridWhenFull::NextWorkspace));
+        assert_eq!(output.when_full_on_move, None);
     }
 
     fn temp_config_path(name: &str) -> std::path::PathBuf {

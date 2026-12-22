@@ -91,6 +91,19 @@ pub fn get_focused_window_id(action_socket: &mut Socket) -> Option<u64> {
     }
 }
 
+/// True while niri's focused window is gone (the workspace it was on has no windows left) or
+/// still sits on the given workspace. Used to check that focus was not grabbed somewhere else
+/// before following a moved window with a focus action.
+pub fn focus_is_unset_or_on_workspace(socket: &mut Socket, workspace_id: u64) -> bool {
+    let Ok(Ok(Response::Windows(windows))) = socket.send(Request::Windows) else {
+        return false;
+    };
+    windows
+        .iter()
+        .find(|window| window.is_focused)
+        .is_none_or(|focused| focused.workspace_id == Some(workspace_id))
+}
+
 pub fn send_action(socket: &mut Socket, action: Action) {
     match socket.send(Request::Action(action)).expect("lost connection to niri") {
         Err(message) => {

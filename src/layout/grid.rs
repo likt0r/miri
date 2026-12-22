@@ -43,6 +43,7 @@ pub struct GridShape {
     pub direction: GridDirection,
     pub new_window: GridNewWindow,
     pub when_full: GridWhenFull,
+    pub when_full_on_move: GridWhenFull,
 }
 
 impl GridShape {
@@ -64,6 +65,9 @@ impl GridShape {
             direction: output_config.and_then(|o| o.direction).unwrap_or(config.direction),
             new_window: output_config.and_then(|o| o.new_window).unwrap_or(config.new_window),
             when_full: output_config.and_then(|o| o.when_full).unwrap_or(config.when_full),
+            when_full_on_move: output_config
+                .and_then(|o| o.when_full_on_move)
+                .unwrap_or(config.when_full_on_move),
         }
     }
 
@@ -341,14 +345,12 @@ pub fn arrange_grid(
     change: GridChange,
     config: &GridConfig,
     socket: &mut Socket,
-) {
+) -> Option<ScrollBack> {
     let shape = GridShape::for_output(config, output);
-    let Some(columns) = tiled_columns(socket, workspace_id) else {
-        return;
-    };
+    let columns = tiled_columns(socket, workspace_id)?;
     let window_count: usize = columns.iter().map(Vec::len).sum();
     if window_count == 0 {
-        return;
+        return None;
     }
 
     let target = shape.physical_target(&arrange_order(&shape, &columns, &change));
@@ -367,10 +369,7 @@ pub fn arrange_grid(
             Direction::Right => Action::ConsumeOrExpelWindowRight { id: Some(id) },
         };
         send_action(socket, action);
-        let Some(columns) = tiled_columns(socket, workspace_id) else {
-            return;
-        };
-        current = columns;
+        current = tiled_columns(socket, workspace_id)?;
     }
     if next_step(&current, &target).is_some() {
         eprintln!(
@@ -381,7 +380,7 @@ pub fn arrange_grid(
     // a reconcile that found nothing to move leaves the workspace untouched: this is what stops the
     // layout events our own rearrangement triggers from bouncing back into another arrangement
     if matches!(change, GridChange::Reconcile { .. }) && !moved {
-        return;
+        return None;
     }
 
     let width = shape.column_width_percentage(target.len());
@@ -406,22 +405,46 @@ pub fn arrange_grid(
         let focused_column = target.iter().position(|column| column.contains(&focused));
         if target.len() <= shape.max_columns && focused_column.is_some_and(|column| column > 0) {
             // Niri animates the layout changes the steps above just made, and a focus action evaluated
-            // against geometry mid-animation leaves the view on the stale scroll offset. Wait for niri to
-            // settle before scrolling back, and leave focus alone if the user grabbed it in the meantime.
-            std::thread::sleep(SCROLL_SETTLE);
-            if focused_window_id(socket) == Some(focused) {
-                send_action(socket, Action::FocusWindow { id: target[0][0] });
-                send_action(socket, Action::FocusWindow { id: focused });
-            }
+            // against geometry mid-animation leaves the view on the stale scroll offset. The animation
+            // has no observable end over IPC, so the scroll-back is handed to the caller instead of
+            // sleeping here: the main loop fires it once things have had time to settle, and only
+            // while [`scroll_back_still_valid`] says nothing has changed in the meantime.
+            return Some(ScrollBack {
+                workspace_id,
+                focused,
+                first: target[0][0],
+                target,
+            });
         } else if focused_window_id(socket) != Some(focused) {
             send_action(socket, Action::FocusWindow { id: focused });
         }
     }
+    None
 }
 
-/// How long to wait for niri to finish animating layout changes before scrolling the view back
-/// after an arrangement, see the scroll-back trick in [`arrange_grid`].
-const SCROLL_SETTLE: Duration = Duration::from_millis(350);
+/// A scroll-back that could not run immediately because niri is still animating the arrangement.
+/// The main loop fires it after things have settled, but only while nothing has changed in between.
+#[derive(Debug, Clone)]
+pub struct ScrollBack {
+    pub workspace_id: u64,
+    /// the window that should hold focus once the view is scrolled back
+    pub focused: u64,
+    /// a window of the first column; focusing it brings the view to the left edge
+    pub first: u64,
+    /// the arrangement the scroll-back was planned against
+    pub target: Columns,
+}
+
+/// True while a [`ScrollBack`] is still both safe and wanted: the window that should regain focus
+/// still has it, and the workspace still shows the arrangement the scroll-back was planned against.
+pub fn scroll_back_still_valid(socket: &mut Socket, scroll_back: &ScrollBack) -> bool {
+    focused_window_id(socket) == Some(scroll_back.focused)
+        && tiled_columns(socket, scroll_back.workspace_id).as_ref() == Some(&scroll_back.target)
+}
+
+/// How long after an arrangement its [`ScrollBack`] may fire: long enough for niri to finish
+/// animating the layout changes, see the scroll-back trick in [`arrange_grid`].
+pub const SCROLL_SETTLE: Duration = Duration::from_millis(350);
 
 #[cfg(test)]
 mod tests {
@@ -444,6 +467,7 @@ mod tests {
             direction,
             new_window,
             when_full: GridWhenFull::AddColumn,
+            when_full_on_move: GridWhenFull::AddColumn,
         }
     }
 

@@ -1,5 +1,5 @@
-use niri_ipc::Event;
 use niri_ipc::state::{EventStreamState, EventStreamStatePart};
+use niri_ipc::{Action, Event};
 use niri_ipc::{Request, socket::Socket};
 
 use tokio::io::{AsyncWriteExt, WriteHalf};
@@ -8,21 +8,28 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, unbounded_ch
 
 use crate::config::MiriConfig;
 use crate::ipc::{Command, IPCMessage, IPCMessageContainer, MiriAction, MiriGet};
-use crate::layout::grid::{Columns, GridChange, arrange_grid, columns_of};
+use crate::layout::grid::{
+    Columns, GridChange, SCROLL_SETTLE, ScrollBack, arrange_grid, columns_of, scroll_back_still_valid,
+};
 use crate::layout::{Arrival, WorkspaceLayout};
 use crate::miri_overrides::handle_override;
 use crate::miri_socket::{MiriListener, MiriSocket};
-use crate::niri_ipc_utils::{get_windows_on_focused_workspace, has_fullscreen_window, warn_if_version_mismatch};
+use crate::niri_ipc_utils::{
+    focus_is_unset_or_on_workspace, get_windows_on_focused_workspace, has_fullscreen_window, send_action,
+    warn_if_version_mismatch,
+};
 use crate::niri_socket::NiriSocket;
 use crate::service_state::{Mode, ServiceState, copy_event_state_to_layout};
 trait CliRunner {
+    /// Returns a [`ScrollBack`] when running the command left a view that has to be scrolled
+    /// back once niri settled, see [`ScrollBack`].
     fn run(
         &self,
         action_socket: &mut Socket,
         event_state: &EventStreamState,
         service_state: &mut ServiceState,
         reply: Option<UnboundedSender<String>>,
-    );
+    ) -> Option<ScrollBack>;
 }
 
 impl CliRunner for Command {
@@ -32,13 +39,14 @@ impl CliRunner for Command {
         event_state: &EventStreamState,
         service_state: &mut ServiceState,
         reply: Option<UnboundedSender<String>>,
-    ) {
+    ) -> Option<ScrollBack> {
         match self {
-            Command::Service { service_command: _ } => {}
+            Command::Service { service_command: _ } => None,
             Command::Action { action } => action.run(action_socket, event_state, service_state, reply),
             Command::Get { get } => get.run(action_socket, event_state, service_state, reply),
             Command::Override { override_action } => {
-                handle_override(override_action.clone(), action_socket, service_state)
+                handle_override(override_action.clone(), action_socket, service_state);
+                None
             }
         }
     }
@@ -51,7 +59,7 @@ impl CliRunner for MiriAction {
         event_state: &EventStreamState,
         service_state: &mut ServiceState,
         _reply: Option<UnboundedSender<String>>,
-    ) {
+    ) -> Option<ScrollBack> {
         if let MiriAction::ReloadConfig = self {
             match MiriConfig::try_load() {
                 Ok(config) => {
@@ -66,11 +74,11 @@ impl CliRunner for MiriAction {
 
         let Some(focused_workspace) = service_state.current_layout.get_focused_workspace_mut() else {
             eprintln!("No focused workspace, ignoring action {:?}", self);
-            return;
+            return None;
         };
         let Some(workspace_windows) = get_windows_on_focused_workspace(event_state) else {
             eprintln!("Could not get workspace windows");
-            return;
+            return None;
         };
 
         match self {
@@ -84,7 +92,7 @@ impl CliRunner for MiriAction {
             }
             MiriAction::ReloadConfig => {}
         }
-        focused_workspace.force_mode(workspace_windows, action_socket, &service_state.config);
+        focused_workspace.force_mode(workspace_windows, action_socket, &service_state.config)
     }
 }
 
@@ -95,14 +103,14 @@ impl CliRunner for MiriGet {
         _event_state: &EventStreamState,
         service_state: &mut ServiceState,
         reply: Option<UnboundedSender<String>>,
-    ) {
+    ) -> Option<ScrollBack> {
         match self {
             MiriGet::FocusedWorkspaceMode { watch } => {
                 println!("[GET]: FocusedWorkspaceMode");
                 let mode = focused_mode(service_state);
                 let Some(reply) = reply else {
                     eprintln!("Get command did not include a reply channel");
-                    return;
+                    return None;
                 };
                 if *watch {
                     if reply.send(mode.clone()).is_ok() {
@@ -114,6 +122,7 @@ impl CliRunner for MiriGet {
                 }
             }
         }
+        None
     }
 }
 
@@ -224,12 +233,26 @@ const RECONCILE_RETRY: tokio::time::Duration = tokio::time::Duration::from_milli
 /// fullscreen cycle) of grid workspaces whose layout changes are waiting to be checked.
 type PendingReconciles = Vec<(tokio::time::Instant, u64, Option<Columns>, bool)>;
 
+/// Scroll-backs waiting for niri to settle, see [`ScrollBack`]. A new arrangement of the same
+/// workspace replaces the pending one; when due, it fires only if nothing has changed since.
+type PendingScrollBacks = Vec<(tokio::time::Instant, ScrollBack)>;
+
+fn schedule_scroll_back(pending: &mut PendingScrollBacks, scroll_back: Option<ScrollBack>) {
+    let Some(scroll_back) = scroll_back else {
+        return;
+    };
+    // a newer arrangement supersedes the pending scroll-back of the same workspace
+    pending.retain(|(_, scheduled)| scheduled.workspace_id != scroll_back.workspace_id);
+    pending.push((tokio::time::Instant::now() + SCROLL_SETTLE, scroll_back));
+}
+
 fn handle_niri_event(
     event: Event,
     event_state: &mut EventStreamState,
     service_state: &mut ServiceState,
     action_socket: &mut Socket,
     pending: &mut PendingReconciles,
+    scroll_backs: &mut PendingScrollBacks,
 ) {
     std::mem::swap(&mut service_state.previous_layout, &mut service_state.current_layout);
     // TODO: find a way to not have to clone the event
@@ -278,12 +301,15 @@ fn handle_niri_event(
                     .get(&window_workspace_id)
                     .and_then(|workspace| workspace.get_focused_window());
 
-                current_workspace.gain_window(
-                    window,
-                    Arrival::Opened,
-                    &service_state.config,
-                    action_socket,
-                    previous_focused_window,
+                schedule_scroll_back(
+                    scroll_backs,
+                    current_workspace.gain_window(
+                        window,
+                        Arrival::Opened,
+                        &service_state.config,
+                        action_socket,
+                        previous_focused_window,
+                    ),
                 );
                 return;
             };
@@ -297,13 +323,35 @@ fn handle_niri_event(
                 if let Some(left_workspace_current_state) =
                     service_state.current_layout.workspaces.get(&previous_workspace.id)
                 {
-                    left_workspace_current_state.lose_window(
-                        Some(previous_workspace),
-                        &service_state.config,
-                        action_socket,
+                    schedule_scroll_back(
+                        scroll_backs,
+                        left_workspace_current_state.lose_window(
+                            Some(previous_workspace),
+                            &service_state.config,
+                            action_socket,
+                        ),
                     );
                 }
-                current_workspace.gain_window(window, Arrival::MovedIn, &service_state.config, action_socket, None);
+                schedule_scroll_back(
+                    scroll_backs,
+                    current_workspace.gain_window(window, Arrival::MovedIn, &service_state.config, action_socket, None),
+                );
+                // A grid override moved this window here without following focus (focusing it mid
+                // transition is what left the view on a stale scroll offset). The layout is
+                // arranged now and the window is visible where it belongs, so focus it: the user
+                // follows the window without the view ever scrolling. Only if focus is still on
+                // the workspace the window came from, so nothing the user grabbed in the meantime
+                // is stolen back.
+                if service_state
+                    .pending_move_focus
+                    .as_ref()
+                    .is_some_and(|pending_move| pending_move.window == window.id)
+                {
+                    let pending_move = service_state.pending_move_focus.take().expect("just checked");
+                    if focus_is_unset_or_on_workspace(action_socket, pending_move.from_workspace) {
+                        send_action(action_socket, Action::FocusWindow { id: window.id });
+                    }
+                }
                 return;
             }
 
@@ -316,17 +364,27 @@ fn handle_niri_event(
                 match (previous_window.is_floating, window.is_floating) {
                     (true, false) => {
                         pending.retain(|(_, id, ..)| *id != window_workspace_id);
-                        current_workspace.gain_window(
-                            window,
-                            Arrival::Tiled,
-                            &service_state.config,
-                            action_socket,
-                            previous_workspace.get_focused_window(),
+                        schedule_scroll_back(
+                            scroll_backs,
+                            current_workspace.gain_window(
+                                window,
+                                Arrival::Tiled,
+                                &service_state.config,
+                                action_socket,
+                                previous_workspace.get_focused_window(),
+                            ),
                         )
                     }
                     (false, true) => {
                         pending.retain(|(_, id, ..)| *id != window_workspace_id);
-                        current_workspace.lose_window(Some(previous_workspace), &service_state.config, action_socket)
+                        schedule_scroll_back(
+                            scroll_backs,
+                            current_workspace.lose_window(
+                                Some(previous_workspace),
+                                &service_state.config,
+                                action_socket,
+                            ),
+                        )
                     }
                     _ => {}
                 }
@@ -338,9 +396,19 @@ fn handle_niri_event(
             let Some(previous_workspace) = service_state.previous_layout.get_window_workspace(id) else {
                 return;
             };
+            if service_state
+                .pending_move_focus
+                .as_ref()
+                .is_some_and(|pending_move| pending_move.window == id)
+            {
+                service_state.pending_move_focus = None;
+            }
             if let Some(current_workspace) = service_state.current_layout.workspaces.get(&previous_workspace.id) {
                 pending.retain(|(_, id, ..)| *id != previous_workspace.id);
-                current_workspace.lose_window(Some(previous_workspace), &service_state.config, action_socket);
+                schedule_scroll_back(
+                    scroll_backs,
+                    current_workspace.lose_window(Some(previous_workspace), &service_state.config, action_socket),
+                );
             }
         }
         niri_ipc::Event::WindowsChanged { windows: _ } => {
@@ -401,12 +469,10 @@ fn reconcile_workspace(
     service_state: &ServiceState,
     action_socket: &mut Socket,
     pending: &mut PendingReconciles,
-) {
-    let Some(workspace) = service_state.current_layout.workspaces.get(&workspace_id) else {
-        return;
-    };
+) -> Option<ScrollBack> {
+    let workspace = service_state.current_layout.workspaces.get(&workspace_id)?;
     if workspace.mode != Mode::Grid {
-        return;
+        return None;
     }
     if has_fullscreen_window(action_socket, workspace_id) {
         // still fullscreen, or niri has not restored the tiled size yet after the exit event:
@@ -418,7 +484,7 @@ fn reconcile_workspace(
             before.cloned(),
             true,
         ));
-        return;
+        return None;
     }
     arrange_grid(
         workspace_id,
@@ -426,7 +492,7 @@ fn reconcile_workspace(
         GridChange::Reconcile { before, trust_before },
         &service_state.config.grid,
         action_socket,
-    );
+    )
 }
 
 pub async fn main_service() {
@@ -437,6 +503,8 @@ pub async fn main_service() {
     let mut service_state = ServiceState::new(config);
     // grids whose layout changes are waiting to be checked, see PendingReconciles
     let mut pending: PendingReconciles = Vec::new();
+    // views waiting to be scrolled back after an arrangement, see PendingScrollBacks
+    let mut scroll_backs: PendingScrollBacks = Vec::new();
 
     warn_if_version_mismatch(&mut action_socket);
 
@@ -444,8 +512,9 @@ pub async fn main_service() {
     tokio::spawn(run_niri_event_listener(tx.clone()));
 
     loop {
-        // grids whose layout changes have gone quiet are checked for drift
         let now = tokio::time::Instant::now();
+
+        // grids whose layout changes have gone quiet are checked for drift
         let due: Vec<(u64, Option<Columns>, bool)> = pending
             .iter()
             .filter(|(at, ..)| *at <= now)
@@ -453,17 +522,44 @@ pub async fn main_service() {
             .collect();
         pending.retain(|(at, ..)| *at > now);
         for (workspace_id, before, trust_before) in due {
-            reconcile_workspace(
-                workspace_id,
-                before.as_ref(),
-                trust_before,
-                &service_state,
-                &mut action_socket,
-                &mut pending,
+            schedule_scroll_back(
+                &mut scroll_backs,
+                reconcile_workspace(
+                    workspace_id,
+                    before.as_ref(),
+                    trust_before,
+                    &service_state,
+                    &mut action_socket,
+                    &mut pending,
+                ),
             );
         }
 
-        let wake = pending.iter().map(|(at, ..)| *at).min();
+        // due scroll-backs fire once niri has had time to settle, and only while neither the
+        // focus nor the arrangement changed in the meantime
+        let due: Vec<ScrollBack> = scroll_backs
+            .iter()
+            .filter(|(at, ..)| *at <= now)
+            .map(|(_, scroll_back)| scroll_back.clone())
+            .collect();
+        scroll_backs.retain(|(at, ..)| *at > now);
+        for scroll_back in due {
+            if scroll_back_still_valid(&mut action_socket, &scroll_back) {
+                send_action(&mut action_socket, Action::FocusWindow { id: scroll_back.first });
+                send_action(
+                    &mut action_socket,
+                    Action::FocusWindow {
+                        id: scroll_back.focused,
+                    },
+                );
+            }
+        }
+
+        let wake = pending
+            .iter()
+            .map(|(at, ..)| *at)
+            .chain(scroll_backs.iter().map(|(at, ..)| *at))
+            .min();
         let event = match wake {
             Some(deadline) => tokio::select! {
                 event = rx.recv() => event,
@@ -478,7 +574,10 @@ pub async fn main_service() {
         };
         match event {
             MiriEvent::CliCommand(command, reply) => {
-                command.run(&mut action_socket, &event_state, &mut service_state, reply);
+                schedule_scroll_back(
+                    &mut scroll_backs,
+                    command.run(&mut action_socket, &event_state, &mut service_state, reply),
+                );
             }
             MiriEvent::NiriEvent(event) => handle_niri_event(
                 event,
@@ -486,6 +585,7 @@ pub async fn main_service() {
                 &mut service_state,
                 &mut action_socket,
                 &mut pending,
+                &mut scroll_backs,
             ),
         }
 

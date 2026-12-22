@@ -13,6 +13,22 @@ pub struct ServiceState {
     pub first_niri_event_received: bool,
     pub mode_watchers: Vec<UnboundedSender<String>>,
     pub last_watched_mode: Option<String>,
+    /// A workspace move a grid override made without following focus, waiting for the target's
+    /// layout to be arranged before the moved window is focused, see [`PendingMoveFocus`].
+    pub pending_move_focus: Option<PendingMoveFocus>,
+}
+
+/// A window a grid override moved to another workspace with `focus: false`: moving a window with
+/// focus makes niri scroll the view to it mid-transition, which is what left the view stuck on a
+/// stale scroll offset once the grid was arranged. The move stays unfocused; once the layout is
+/// arranged (and the window is visible where it belongs), the moved window is focused instead —
+/// focusing a visible window does not scroll, so the view never leaves a stale offset.
+pub struct PendingMoveFocus {
+    /// the window that was moved
+    pub window: u64,
+    /// the workspace it was moved from; focus is only followed if it is still on that workspace,
+    /// so a workspace or focus the user grabbed in the meantime is not stolen back
+    pub from_workspace: u64,
 }
 
 impl ServiceState {
@@ -24,6 +40,7 @@ impl ServiceState {
             first_niri_event_received: false,
             mode_watchers: Vec::new(),
             last_watched_mode: None,
+            pending_move_focus: None,
         }
     }
 

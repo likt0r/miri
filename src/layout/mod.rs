@@ -7,7 +7,7 @@ pub mod scroll;
 use crate::{
     config::{GridWhenFull, MiriConfig},
     layout::{
-        grid::{GridChange, GridShape, arrange_grid, columns_of},
+        grid::{GridChange, GridShape, ScrollBack, arrange_grid, columns_of},
         master::{force_master_layout, handle_master_gain_window, handle_master_lose_window},
         next_workspace::move_to_next_workspace_if_full,
         scroll::force_scroll_layout,
@@ -27,6 +27,8 @@ pub enum Arrival {
 }
 
 pub trait WorkspaceLayout {
+    /// Returns a [`ScrollBack`] when an arrangement left the view scrolled and it has to be
+    /// scrolled back once niri settled, see [`ScrollBack`].
     fn gain_window(
         &self,
         new_window: &Window,
@@ -34,10 +36,15 @@ pub trait WorkspaceLayout {
         config: &MiriConfig,
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
-    );
+    ) -> Option<ScrollBack>;
     /// `before` is this workspace as it was before it lost the window (layouts that care about the old order)
-    fn lose_window(&self, before: Option<&MiriWorkspace>, config: &MiriConfig, action_socket: &mut Socket);
-    fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig);
+    fn lose_window(
+        &self,
+        before: Option<&MiriWorkspace>,
+        config: &MiriConfig,
+        action_socket: &mut Socket,
+    ) -> Option<ScrollBack>;
+    fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig) -> Option<ScrollBack>;
 }
 
 impl WorkspaceLayout for MiriWorkspace {
@@ -48,23 +55,29 @@ impl WorkspaceLayout for MiriWorkspace {
         config: &MiriConfig,
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
-    ) {
+    ) -> Option<ScrollBack> {
         if new_window.is_floating {
-            return;
+            return None;
         }
 
         match self.mode {
             Mode::Master => {
                 handle_master_gain_window(self, new_window, config, action_socket, previous_focused_window);
+                None
             }
             Mode::Grid => {
-                // only windows that just opened move on: a window moved here on purpose stays
+                // only windows that just opened, or that were moved onto a full grid when
+                // `when_full_on_move` says so, move on: a window moved onto a grid with room stays
                 let shape = GridShape::for_output(&config.grid, self.output.as_deref());
-                if arrival == Arrival::Opened
-                    && shape.when_full == GridWhenFull::NextWorkspace
+                let when_full = match arrival {
+                    Arrival::Opened => shape.when_full,
+                    Arrival::MovedIn => shape.when_full_on_move,
+                    _ => GridWhenFull::AddColumn,
+                };
+                if when_full == GridWhenFull::NextWorkspace
                     && move_to_next_workspace_if_full(action_socket, self.id, new_window.id, shape.capacity())
                 {
-                    return;
+                    return None;
                 }
                 arrange_grid(
                     self.id,
@@ -75,16 +88,22 @@ impl WorkspaceLayout for MiriWorkspace {
                     },
                     &config.grid,
                     action_socket,
-                );
+                )
             }
-            Mode::Scroll => {}
+            Mode::Scroll => None,
         }
     }
 
-    fn lose_window(&self, before: Option<&MiriWorkspace>, config: &MiriConfig, action_socket: &mut Socket) {
+    fn lose_window(
+        &self,
+        before: Option<&MiriWorkspace>,
+        config: &MiriConfig,
+        action_socket: &mut Socket,
+    ) -> Option<ScrollBack> {
         match self.mode {
             Mode::Master => {
                 handle_master_lose_window(self, config, action_socket);
+                None
             }
             Mode::Grid => {
                 // niri closes the gap by moving the windows below up, which scrambles a row-wise fill order;
@@ -100,12 +119,15 @@ impl WorkspaceLayout for MiriWorkspace {
                     action_socket,
                 )
             }
-            Mode::Scroll => {}
+            Mode::Scroll => None,
         }
     }
-    fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig) {
+    fn force_mode(&self, windows: Vec<&Window>, socket: &mut Socket, config: &MiriConfig) -> Option<ScrollBack> {
         match self.mode {
-            Mode::Master => force_master_layout(windows, socket, config),
+            Mode::Master => {
+                force_master_layout(windows, socket, config);
+                None
+            }
             Mode::Grid => arrange_grid(
                 self.id,
                 self.output.as_deref(),
@@ -117,6 +139,7 @@ impl WorkspaceLayout for MiriWorkspace {
                 if config.scroll.spread_windows_on_enter {
                     force_scroll_layout(windows, socket, config.scroll.column_width_percentage);
                 }
+                None
             }
         }
     }
