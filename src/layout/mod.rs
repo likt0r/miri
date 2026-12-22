@@ -85,6 +85,7 @@ impl WorkspaceLayout for MiriWorkspace {
                     GridChange::Gained {
                         window: new_window.id,
                         focused_before: previous_focused_window.map(|w| w.id),
+                        arrival,
                     },
                     &config.grid,
                     action_socket,

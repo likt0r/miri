@@ -116,6 +116,8 @@ pub enum GridWhenFull {
     /// the grid grows by columns that scroll off screen
     #[default]
     AddColumn,
+    /// the grid grows by a further row: windows get shorter, but all of them stay on screen
+    AddRow,
     /// the window moves to the next workspace on the same output that has room, and focus follows it
     NextWorkspace,
 }
@@ -321,6 +323,16 @@ when_full = "next-workspace"
         assert_eq!(output.max_rows, None);
         assert_eq!(output.when_full, Some(GridWhenFull::NextWorkspace));
         assert_eq!(output.when_full_on_move, None);
+    }
+
+    #[test]
+    fn add_row_loads_as_a_when_full_value() {
+        let config = load_toml(
+            "add-row",
+            "[grid]\nwhen_full = \"add-row\"\nwhen_full_on_move = \"add-row\"\n",
+        );
+        assert_eq!(config.grid.when_full, GridWhenFull::AddRow);
+        assert_eq!(config.grid.when_full_on_move, GridWhenFull::AddRow);
     }
 
     fn temp_config_path(name: &str) -> std::path::PathBuf {

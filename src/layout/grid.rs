@@ -1,5 +1,6 @@
 //! Grid layout: windows fill columns of at most `max_rows` windows, and at most `max_columns` columns share
-//! the screen; further columns scroll like niri's normal layout.
+//! the screen; further columns scroll like niri's normal layout, or with `when_full = "add-row"` the grid
+//! grows a further row instead so every window stays on screen.
 //!
 //! `fill` decides the order in which the grid fills up (max_rows = 2, max_columns = 3):
 //!
@@ -25,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{GridConfig, GridDirection, GridFill, GridNewWindow, GridWhenFull};
 use crate::niri_ipc_utils::send_action;
 use crate::service_state::MiriWorkspace;
+
+use super::Arrival;
 
 /// Columns of window ids, left to right, each top to bottom.
 pub type Columns = Vec<Vec<u64>>;
@@ -165,6 +168,32 @@ impl GridShape {
     pub fn column_width_percentage(&self, column_count: usize) -> f64 {
         100.0 / column_count.clamp(1, self.max_columns) as f64
     }
+
+    /// The `when_full` policy that governs a change: a window that was moved onto the workspace
+    /// follows `when_full_on_move`, everything else follows `when_full`.
+    pub fn when_full_for(&self, change: &GridChange) -> GridWhenFull {
+        match change {
+            GridChange::Gained {
+                arrival: Arrival::MovedIn,
+                ..
+            } => self.when_full_on_move,
+            _ => self.when_full,
+        }
+    }
+
+    /// The shape of a workspace holding `window_count` windows under the `when_full` policy
+    /// `when_full`. With [`GridWhenFull::AddRow`] the grid grows one row at a time so every window
+    /// stays on screen and just gets shorter; with any other policy the configured shape is kept
+    /// and windows past the screen scroll like niri's normal layout.
+    pub fn grown_to_fit(&self, window_count: usize, when_full: GridWhenFull) -> Self {
+        if window_count > self.capacity() && when_full == GridWhenFull::AddRow {
+            let mut grown = *self;
+            grown.max_rows = window_count.div_ceil(self.max_columns);
+            grown
+        } else {
+            *self
+        }
+    }
 }
 
 fn find(columns: &Columns, id: u64) -> Option<(usize, usize)> {
@@ -279,8 +308,13 @@ fn focused_window_id(socket: &mut Socket) -> Option<u64> {
 /// What changed on the workspace before it is arranged again.
 #[derive(Debug, Clone, Copy)]
 pub enum GridChange<'a> {
-    /// a window joined the workspace; `focused_before` is the window that had focus before it
-    Gained { window: u64, focused_before: Option<u64> },
+    /// a window joined the workspace; `focused_before` is the window that had focus before it and
+    /// `arrival` how the window came, since a moved window follows `when_full_on_move`
+    Gained {
+        window: u64,
+        focused_before: Option<u64>,
+        arrival: Arrival,
+    },
     /// a window left; `before` are the physical columns as they were before it left, when known
     Lost { before: Option<&'a Columns> },
     /// rebuild the grid from the current order
@@ -303,7 +337,9 @@ pub enum GridChange<'a> {
 /// otherwise from the current layout, placing a newly gained window according to `shape.new_window`.
 pub fn arrange_order(shape: &GridShape, current: &Columns, change: &GridChange) -> Vec<u64> {
     match change {
-        GridChange::Gained { window, focused_before } => {
+        GridChange::Gained {
+            window, focused_before, ..
+        } => {
             // read the grid without the new window: niri opens it as a column somewhere in the middle, which
             // would shift the column index of everything to its right
             let without_new: Columns = current
@@ -352,6 +388,9 @@ pub fn arrange_grid(
     if window_count == 0 {
         return None;
     }
+    // with `when_full = "add-row"` a workspace that holds more than the configured grid grows a
+    // further row instead of pushing columns off screen; see [`GridShape::grown_to_fit`]
+    let shape = shape.grown_to_fit(window_count, shape.when_full_for(&change));
 
     let target = shape.physical_target(&arrange_order(&shape, &columns, &change));
     let focused = focused_window_id(socket);
@@ -585,6 +624,80 @@ mod tests {
     }
 
     #[test]
+    fn add_row_grows_the_grid_downward_instead_of_off_screen() {
+        // snake 2x2 with when_full = "add-row": the fifth window opens a third row instead of a
+        // column that scrolls off screen; the windows just get shorter
+        let mut grid = shape(2, 2, GridFill::Snake);
+        grid.when_full = GridWhenFull::AddRow;
+        let grown = grid.grown_to_fit(5, grid.when_full);
+        assert_eq!(grown.max_rows, 3);
+        assert_eq!(grown.max_columns, 2);
+
+        // niri opened the fifth window as a column of its own on the right
+        let current = vec![vec![1, 4], vec![2, 3], vec![5]];
+        let change = GridChange::Gained {
+            window: 5,
+            focused_before: None,
+            arrival: Arrival::Opened,
+        };
+        let order = arrange_order(&grown, &current, &change);
+        assert_eq!(order, vec![1, 2, 3, 4, 5]);
+        let target = grown.physical_target(&order);
+        assert_eq!(target, vec![vec![1, 4, 5], vec![2, 3]]);
+        assert_eq!(arrange_simulated(current, &target).0, target);
+    }
+
+    #[test]
+    fn add_row_shrinks_back_when_a_window_closes() {
+        let mut grid = shape(2, 2, GridFill::Snake);
+        grid.when_full = GridWhenFull::AddRow;
+        // three rows were grown for the fifth window; it closed
+        let before = vec![vec![1, 4, 5], vec![2, 3]];
+        let current = vec![vec![1, 4, 5], vec![2]];
+        assert_eq!(grid.grown_to_fit(4, grid.when_full), grid, "four windows fit 2x2 again");
+        let change = GridChange::Lost { before: Some(&before) };
+        let order = arrange_order(&grid, &current, &change);
+        assert_eq!(order, vec![1, 2, 4, 5]);
+        let target = grid.physical_target(&order);
+        assert_eq!(target, vec![vec![1, 5], vec![2, 4]]);
+        assert_eq!(arrange_simulated(current, &target).0, target);
+    }
+
+    #[test]
+    fn the_move_policy_grows_the_grid_only_where_it_is_add_row() {
+        let mut grid = shape(2, 2, GridFill::Snake);
+        grid.when_full = GridWhenFull::NextWorkspace;
+        grid.when_full_on_move = GridWhenFull::AddRow;
+
+        let moved = GridChange::Gained {
+            window: 5,
+            focused_before: None,
+            arrival: Arrival::MovedIn,
+        };
+        let opened = GridChange::Gained {
+            window: 5,
+            focused_before: None,
+            arrival: Arrival::Opened,
+        };
+        assert_eq!(grid.when_full_for(&moved), GridWhenFull::AddRow);
+        assert_eq!(grid.when_full_for(&opened), GridWhenFull::NextWorkspace);
+        // an opened window bounces to another workspace, so nothing grows; a moved one does
+        assert_eq!(grid.grown_to_fit(5, grid.when_full_for(&opened)), grid);
+        assert_eq!(grid.grown_to_fit(5, grid.when_full_for(&moved)).max_rows, 3);
+        // a plain rearrange follows when_full
+        assert_eq!(grid.when_full_for(&GridChange::Rearrange), GridWhenFull::NextWorkspace);
+    }
+
+    #[test]
+    fn add_row_keeps_add_column_the_default_for_other_policies() {
+        // without the policy, an overfull grid keeps its configured shape and scrolls
+        let grid = shape(2, 2, GridFill::Snake);
+        assert_eq!(grid.grown_to_fit(5, GridWhenFull::AddColumn), grid);
+        assert_eq!(grid.grown_to_fit(5, GridWhenFull::NextWorkspace), grid);
+        assert_eq!(grid.grown_to_fit(4, GridWhenFull::AddRow), grid);
+    }
+
+    #[test]
     fn fill_order_reads_the_grid_back_and_puts_the_new_window_last() {
         let rows = shape(2, 3, GridFill::Rows);
         // niri opened window 9 next to the focused window 2
@@ -592,6 +705,7 @@ mod tests {
         let change = GridChange::Gained {
             window: 9,
             focused_before: None,
+            arrival: Arrival::Opened,
         };
         assert_eq!(arrange_order(&rows, &current, &change), vec![1, 2, 3, 9]);
 
@@ -607,6 +721,7 @@ mod tests {
         let change = GridChange::Gained {
             window: 9,
             focused_before: None,
+            arrival: Arrival::Opened,
         };
         let order = arrange_order(&grid, &current, &change);
         assert_eq!(order, vec![1, 2, 3, 9]);
@@ -658,6 +773,7 @@ mod tests {
                                     let gained = GridChange::Gained {
                                         window: permutation[count - 1],
                                         focused_before: Some(permutation[0]),
+                                        arrival: Arrival::Opened,
                                     };
                                     for change in [
                                         gained,
@@ -692,6 +808,7 @@ mod tests {
         let change = GridChange::Gained {
             window: 5,
             focused_before: None,
+            arrival: Arrival::Opened,
         };
         let order = arrange_order(&grid, &current, &change);
         assert_eq!(order, vec![1, 2, 3, 4, 5]);
@@ -808,6 +925,7 @@ mod tests {
         let change = GridChange::Gained {
             window: 9,
             focused_before: None,
+            arrival: Arrival::Opened,
         };
         let order = arrange_order(&grid, &current, &change);
         assert_eq!(order, vec![1, 2, 3, 4, 9]);
@@ -823,6 +941,7 @@ mod tests {
         let change = GridChange::Gained {
             window: 9,
             focused_before: None,
+            arrival: Arrival::Opened,
         };
         let order = arrange_order(&grid, &current, &change);
         assert_eq!(order, vec![9, 1, 2, 3]);
@@ -844,6 +963,7 @@ mod tests {
         let change = GridChange::Gained {
             window: 9,
             focused_before: Some(2),
+            arrival: Arrival::Opened,
         };
         let order = arrange_order(&grid, &current, &change);
         assert_eq!(order, vec![1, 2, 9, 3, 4]);
@@ -866,6 +986,7 @@ mod tests {
             let change = GridChange::Gained {
                 window: 9,
                 focused_before,
+                arrival: Arrival::Opened,
             };
             assert_eq!(arrange_order(&grid, &current, &change), vec![1, 2, 9]);
         }

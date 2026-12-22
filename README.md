@@ -158,8 +158,10 @@ direction = "left-to-right"
 # Where a window that joins the grid goes: "last" (next free slot), "first" (every other window moves one slot on)
 # or "after-focused" (right after the window that had focus)
 new_window = "last"
-# When a newly opened window does not fit: "add-column" (scroll further columns in) or "next-workspace"
-# (a newly opened window moves to the next workspace on the same monitor that has room, focus follows it)
+# When a newly opened window does not fit: "add-column" (scroll further columns in), "add-row"
+# (the grid grows a further row so every window stays on screen and just gets shorter) or
+# "next-workspace" (the window moves to the next workspace on the same monitor that has room,
+# focus follows it)
 when_full = "add-column"
 # Same choice for windows moved onto a full grid; defaults to "add-column" so manual moves do not
 # spring away to another workspace unless asked to
