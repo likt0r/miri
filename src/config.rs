@@ -135,8 +135,10 @@ pub struct GridConfig {
     /// what happens to a window moved onto a full grid; defaults to growing the grid like
     /// `when_full = "add-column"`, so manual moves do not spring away unless asked to
     pub when_full_on_move: GridWhenFull,
-    /// per-output overrides, keyed by output name (e.g. "eDP-1")
+    /// per-output overrides, keyed by output name or EDID description (e.g. "eDP-1" or "Acer Technologies XB323U TKWEE0018521")
     pub outputs: HashMap<String, GridOutputConfig>,
+    /// ordered per-output rules matching by EDID description, port name, logical resolution, or physical diagonal
+    pub output_rules: Vec<GridOutputRule>,
 }
 
 impl Default for GridConfig {
@@ -150,6 +152,7 @@ impl Default for GridConfig {
             when_full: GridWhenFull::default(),
             when_full_on_move: GridWhenFull::AddColumn,
             outputs: HashMap::new(),
+            output_rules: Vec::new(),
         }
     }
 }
@@ -166,24 +169,51 @@ pub struct GridOutputConfig {
     pub when_full_on_move: Option<GridWhenFull>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridOutputRule {
+    /// Connector name (e.g. "eDP-1"), full EDID description ("Acer Technologies XB323U TKWEE0018521"),
+    /// or make + model ("Lenovo Group Limited 0x403A"), matched case-insensitively.
+    pub output: Option<String>,
+    /// Logical width bounds in pixels.
+    pub min_width: Option<u32>,
+    pub max_width: Option<u32>,
+    /// Logical height bounds in pixels.
+    pub min_height: Option<u32>,
+    pub max_height: Option<u32>,
+    /// Physical screen diagonal bounds in inches (from EDID physical_size).
+    pub min_diagonal: Option<f64>,
+    pub max_diagonal: Option<f64>,
+    pub max_rows: Option<usize>,
+    pub max_columns: Option<usize>,
+    pub fill: Option<GridFill>,
+    pub direction: Option<GridDirection>,
+    pub new_window: Option<GridNewWindow>,
+    pub when_full: Option<GridWhenFull>,
+    pub when_full_on_move: Option<GridWhenFull>,
+}
+
+impl GridOutputRule {
+    pub fn as_output_config(&self) -> GridOutputConfig {
+        GridOutputConfig {
+            max_rows: self.max_rows,
+            max_columns: self.max_columns,
+            fill: self.fill,
+            direction: self.direction,
+            new_window: self.new_window,
+            when_full: self.when_full,
+            when_full_on_move: self.when_full_on_move,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MiriConfig {
     pub global: GlobalConfig,
     pub master: MasterConfig,
     pub scroll: ScrollConfig,
     pub grid: GridConfig,
-}
-
-impl Default for MiriConfig {
-    fn default() -> Self {
-        Self {
-            global: GlobalConfig::default(),
-            master: MasterConfig::default(),
-            scroll: ScrollConfig::default(),
-            grid: GridConfig::default(),
-        }
-    }
 }
 
 impl MiriConfig {
@@ -375,5 +405,39 @@ when_full = "next-workspace"
         let config = MiriConfig::from_file(&path);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(config.expect("config parses").grid.fill, GridFill::Snake);
+    }
+
+    #[test]
+    fn output_rules_load_from_toml_including_dots_and_size_bounds() {
+        let config = load_toml(
+            "output-rules",
+            r#"
+[[grid.output_rules]]
+output = "Dell Inc. U2720Q ABC123"
+max_columns = 3
+fill = "snake"
+
+[[grid.output_rules]]
+max_width = 1920
+max_diagonal = 16.0
+max_columns = 2
+when_full_on_move = "add-row"
+"#,
+        );
+        assert_eq!(config.grid.output_rules.len(), 2);
+        assert_eq!(
+            config.grid.output_rules[0].output.as_deref(),
+            Some("Dell Inc. U2720Q ABC123")
+        );
+        assert_eq!(config.grid.output_rules[0].max_columns, Some(3));
+        assert_eq!(config.grid.output_rules[0].fill, Some(GridFill::Snake));
+        assert_eq!(config.grid.output_rules[1].output, None);
+        assert_eq!(config.grid.output_rules[1].max_width, Some(1920));
+        assert_eq!(config.grid.output_rules[1].max_diagonal, Some(16.0));
+        assert_eq!(config.grid.output_rules[1].max_columns, Some(2));
+        assert_eq!(
+            config.grid.output_rules[1].when_full_on_move,
+            Some(GridWhenFull::AddRow)
+        );
     }
 }

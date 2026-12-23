@@ -7,7 +7,7 @@
 //! ```text
 //! rows:    [1/2] [3/4] [5/6] [7/8] ...   a column fills up before the next one starts
 //! columns: [1/4] [2/5] [3/6] [7/8] ...   one row across all columns, then the next row
-//! snake:   [1/6] [2/5] [3/4] [7/8] ...   every second row runs right to left
+//! snake:   [1/6] [2/5] [3/4] [7/8] ...   every row after the first runs right to left
 //! ```
 //!
 //! `direction` mirrors the columns on screen: right-to-left puts the first window on the right and adds further
@@ -23,8 +23,10 @@ use std::time::Duration;
 use niri_ipc::{Action, Request, Response, SizeChange, socket::Socket};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{GridConfig, GridDirection, GridFill, GridNewWindow, GridWhenFull};
-use crate::niri_ipc_utils::send_action;
+use crate::config::{
+    GridConfig, GridDirection, GridFill, GridNewWindow, GridOutputConfig, GridOutputRule, GridWhenFull,
+};
+use crate::niri_ipc_utils::{get_output, send_action};
 use crate::service_state::MiriWorkspace;
 
 use super::Arrival;
@@ -36,6 +38,174 @@ pub type Columns = Vec<Vec<u64>>;
 pub enum Direction {
     Left,
     Right,
+}
+
+/// Identifying metadata of a niri output, used to match per-output grid rules by hardware ID
+/// (make/model/serial), connector port, logical resolution, or physical diagonal.
+#[derive(Debug, Clone, Default)]
+pub struct OutputDescriptor {
+    pub name: String,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    /// Logical (or fallback mode) dimensions in pixels: (width, height).
+    pub logical_size: Option<(u32, u32)>,
+    /// Physical dimensions in millimeters: (width_mm, height_mm).
+    pub physical_size_mm: Option<(u32, u32)>,
+}
+
+impl OutputDescriptor {
+    pub fn from_name(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    pub fn from_niri_output(output: &niri_ipc::Output) -> Self {
+        let make = Some(output.make.trim().to_string()).filter(|s| !s.is_empty());
+        let model = Some(output.model.trim().to_string()).filter(|s| !s.is_empty());
+        let serial = output
+            .serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+            .map(str::to_string);
+        let logical_size = output.logical.map(|l| (l.width, l.height)).or_else(|| {
+            output
+                .current_mode
+                .and_then(|index| output.modes.get(index))
+                .or_else(|| output.modes.iter().find(|mode| mode.is_preferred))
+                .or_else(|| output.modes.first())
+                .map(|mode| (u32::from(mode.width), u32::from(mode.height)))
+        });
+        let physical_size_mm = output.physical_size.filter(|&(w, h)| w > 0 && h > 0);
+        Self {
+            name: output.name.clone(),
+            make,
+            model,
+            serial,
+            logical_size,
+            physical_size_mm,
+        }
+    }
+
+    /// `"<make> <model>"` (without serial), when either make or model is known.
+    pub fn make_model(&self) -> Option<String> {
+        let parts: Vec<&str> = [self.make.as_deref(), self.model.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() { None } else { Some(parts.join(" ")) }
+    }
+
+    /// `"<make> <model> <serial>"` when a real serial is known.
+    pub fn full_description(&self) -> Option<String> {
+        let mm = self.make_model()?;
+        let serial = self.serial.as_deref()?;
+        Some(format!("{} {}", mm, serial))
+    }
+
+    /// Niri's human-readable output description (`"<make> <model> <serial|Unknown>"`), as shown in `niri msg outputs`.
+    pub fn niri_description(&self) -> Option<String> {
+        let mm = self.make_model()?;
+        let serial = self.serial.as_deref().unwrap_or("Unknown");
+        Some(format!("{} {}", mm, serial))
+    }
+
+    /// Physical screen diagonal in inches, derived from EDID physical_size (mm).
+    pub fn diagonal_inches(&self) -> Option<f64> {
+        self.physical_size_mm
+            .map(|(w, h)| (f64::from(w)).hypot(f64::from(h)) / 25.4)
+    }
+}
+
+fn normalized_eq(a: &str, b: &str) -> bool {
+    let mut a_words = a.split_whitespace();
+    let mut b_words = b.split_whitespace();
+    loop {
+        match (a_words.next(), b_words.next()) {
+            (Some(aw), Some(bw)) if aw.eq_ignore_ascii_case(bw) => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn match_output_pattern(pattern: &str, desc: &OutputDescriptor) -> Option<u8> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return None;
+    }
+    if desc
+        .full_description()
+        .as_deref()
+        .is_some_and(|full| normalized_eq(pattern, full))
+    {
+        return Some(30);
+    }
+    if desc
+        .niri_description()
+        .as_deref()
+        .is_some_and(|niri_desc| normalized_eq(pattern, niri_desc))
+    {
+        return Some(25);
+    }
+    if desc
+        .make_model()
+        .as_deref()
+        .is_some_and(|mm| normalized_eq(pattern, mm))
+    {
+        return Some(20);
+    }
+    if !desc.name.is_empty() && normalized_eq(pattern, &desc.name) {
+        return Some(10);
+    }
+    None
+}
+
+fn rule_match_specificity(rule: &GridOutputRule, desc: &OutputDescriptor) -> Option<u8> {
+    let output_pattern = rule.output.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let has_resolution =
+        rule.min_width.is_some() || rule.max_width.is_some() || rule.min_height.is_some() || rule.max_height.is_some();
+    let has_diagonal = rule.min_diagonal.is_some() || rule.max_diagonal.is_some();
+    if output_pattern.is_none() && !has_resolution && !has_diagonal {
+        return None;
+    }
+
+    let mut specificity = 0u8;
+    if let Some(pattern) = output_pattern {
+        specificity += match_output_pattern(pattern, desc)?;
+    }
+    if has_resolution {
+        let (width, height) = desc.logical_size?;
+        if rule.min_width.is_some_and(|min| width < min) {
+            return None;
+        }
+        if rule.max_width.is_some_and(|max| width > max) {
+            return None;
+        }
+        if rule.min_height.is_some_and(|min| height < min) {
+            return None;
+        }
+        if rule.max_height.is_some_and(|max| height > max) {
+            return None;
+        }
+        specificity += 2;
+    }
+    if has_diagonal {
+        let diagonal = desc.diagonal_inches()?;
+        // small tolerance (0.05") so nominal sizes like 14.0" match cleanly despite mm rounding
+        if rule.min_diagonal.is_some_and(|min| diagonal + 0.05 < min) {
+            return None;
+        }
+        if rule.max_diagonal.is_some_and(|max| diagonal - 0.05 > max) {
+            return None;
+        }
+        specificity += 1;
+    }
+    Some(specificity)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,13 +221,46 @@ pub struct GridShape {
 
 impl GridShape {
     pub fn for_output(config: &GridConfig, output: Option<&str>) -> Self {
-        let output_config = output.and_then(|output| {
-            config
-                .outputs
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(output))
-                .map(|(_, output_config)| output_config)
+        let desc = output.map(OutputDescriptor::from_name);
+        Self::for_output_descriptor(config, desc.as_ref())
+    }
+
+    pub fn for_live_output(config: &GridConfig, output: Option<&str>, socket: &mut Socket) -> Self {
+        let Some(output_name) = output else {
+            return Self::for_output_descriptor(config, None);
+        };
+        if config.outputs.is_empty() && config.output_rules.is_empty() {
+            return Self::for_output_descriptor(config, None);
+        }
+        let desc = get_output(socket, output_name)
+            .map(|info| OutputDescriptor::from_niri_output(&info))
+            .unwrap_or_else(|| OutputDescriptor::from_name(output_name));
+        Self::for_output_descriptor(config, Some(&desc))
+    }
+
+    pub fn for_output_descriptor(config: &GridConfig, output: Option<&OutputDescriptor>) -> Self {
+        let matched: Option<GridOutputConfig> = output.and_then(|desc| {
+            let mut best: Option<(u8, GridOutputConfig)> = None;
+            for rule in &config.output_rules {
+                if let Some(score) = rule_match_specificity(rule, desc)
+                    && best.as_ref().is_none_or(|(best_score, _)| score > *best_score)
+                {
+                    best = Some((score, rule.as_output_config()));
+                }
+            }
+            // Legacy `[grid.outputs."<key>"]` map, sorted by key for deterministic tie-breaking.
+            let mut legacy: Vec<(&String, &GridOutputConfig)> = config.outputs.iter().collect();
+            legacy.sort_by_key(|(a, _)| *a);
+            for (name, output_config) in legacy {
+                if let Some(score) = match_output_pattern(name, desc)
+                    && best.as_ref().is_none_or(|(best_score, _)| score > *best_score)
+                {
+                    best = Some((score, output_config.clone()));
+                }
+            }
+            best.map(|(_, cfg)| cfg)
         });
+        let output_config = matched.as_ref();
         GridShape {
             max_rows: output_config.and_then(|o| o.max_rows).unwrap_or(config.max_rows).max(1),
             max_columns: output_config
@@ -97,7 +300,8 @@ impl GridShape {
                 if index < screen {
                     let row = index / self.max_columns;
                     let k = index % self.max_columns;
-                    let column = if row % 2 == 0 { k } else { self.max_columns - 1 - k };
+                    // the first row runs left to right, every row after it back right to left
+                    let column = if row == 0 { k } else { self.max_columns - 1 - k };
                     (column, row)
                 } else {
                     let overflow = index - screen;
@@ -116,7 +320,7 @@ impl GridShape {
             GridFill::Snake if column < self.max_columns => (
                 0,
                 row,
-                if row % 2 == 0 {
+                if row == 0 {
                     column
                 } else {
                     self.max_columns - 1 - column
@@ -218,12 +422,11 @@ pub fn next_step(current: &Columns, target: &Columns) -> Option<(u64, Direction)
                 continue;
             }
 
-            if row > 0 {
-                if let Some(here) = here {
-                    if here.len() > row {
-                        return Some((here[here.len() - 1], Direction::Right));
-                    }
-                }
+            if row > 0
+                && let Some(here) = here
+                && here.len() > row
+            {
+                return Some((here[here.len() - 1], Direction::Right));
             }
 
             // a window that niri no longer shows can't be placed, skip it
@@ -382,7 +585,7 @@ pub fn arrange_grid(
     config: &GridConfig,
     socket: &mut Socket,
 ) -> Option<ScrollBack> {
-    let shape = GridShape::for_output(config, output);
+    let shape = GridShape::for_live_output(config, output, socket);
     let columns = tiled_columns(socket, workspace_id)?;
     let window_count: usize = columns.iter().map(Vec::len).sum();
     if window_count == 0 {
@@ -626,7 +829,8 @@ mod tests {
     #[test]
     fn add_row_grows_the_grid_downward_instead_of_off_screen() {
         // snake 2x2 with when_full = "add-row": the fifth window opens a third row instead of a
-        // column that scrolls off screen; the windows just get shorter
+        // column that scrolls off screen; the new row runs back right to left like the second, so
+        // the window sits under the one on the right; the windows just get shorter
         let mut grid = shape(2, 2, GridFill::Snake);
         grid.when_full = GridWhenFull::AddRow;
         let grown = grid.grown_to_fit(5, grid.when_full);
@@ -643,17 +847,31 @@ mod tests {
         let order = arrange_order(&grown, &current, &change);
         assert_eq!(order, vec![1, 2, 3, 4, 5]);
         let target = grown.physical_target(&order);
-        assert_eq!(target, vec![vec![1, 4, 5], vec![2, 3]]);
+        assert_eq!(target, vec![vec![1, 4], vec![2, 3, 5]]);
         assert_eq!(arrange_simulated(current, &target).0, target);
+    }
+
+    #[test]
+    fn snake_rows_after_the_first_all_run_back_right_to_left() {
+        // every row after the first continues right to left, also a third one
+        let grid = shape(3, 2, GridFill::Snake);
+        let target = grid.target(&(1..=6).collect::<Vec<u64>>());
+        assert_eq!(target, vec![vec![1, 4, 6], vec![2, 3, 5]]);
+        // with a half-filled third row the window sits on the right, under the one before it
+        let grid = shape(3, 2, GridFill::Snake);
+        assert_eq!(
+            grid.target(&(1..=5).collect::<Vec<u64>>()),
+            vec![vec![1, 4], vec![2, 3, 5]]
+        );
     }
 
     #[test]
     fn add_row_shrinks_back_when_a_window_closes() {
         let mut grid = shape(2, 2, GridFill::Snake);
         grid.when_full = GridWhenFull::AddRow;
-        // three rows were grown for the fifth window; it closed
-        let before = vec![vec![1, 4, 5], vec![2, 3]];
-        let current = vec![vec![1, 4, 5], vec![2]];
+        // a third row was grown for the fifth window; it closed
+        let before = vec![vec![1, 4], vec![2, 3, 5]];
+        let current = vec![vec![1, 4], vec![2, 5]];
         assert_eq!(grid.grown_to_fit(4, grid.when_full), grid, "four windows fit 2x2 again");
         let change = GridChange::Lost { before: Some(&before) };
         let order = arrange_order(&grid, &current, &change);
@@ -1020,5 +1238,133 @@ mod tests {
             shape(3, 4, GridFill::Rows)
         );
         assert_eq!(GridShape::for_output(&config, None), shape(3, 4, GridFill::Rows));
+    }
+
+    #[test]
+    fn output_rules_match_by_hardware_id_regardless_of_port() {
+        let acer_dp7 = OutputDescriptor {
+            name: "DP-7".to_string(),
+            make: Some("Acer Technologies".to_string()),
+            model: Some("XB323U".to_string()),
+            serial: Some("TKWEE0018521".to_string()),
+            logical_size: Some((2560, 1440)),
+            physical_size_mm: Some((710, 400)),
+        };
+        let acer_dp9 = OutputDescriptor {
+            name: "DP-9".to_string(),
+            ..acer_dp7.clone()
+        };
+        let laptop = OutputDescriptor {
+            name: "eDP-1".to_string(),
+            make: Some("Lenovo Group Limited".to_string()),
+            model: Some("0x403A".to_string()),
+            serial: None,
+            logical_size: Some((1920, 1200)),
+            physical_size_mm: Some((300, 190)),
+        };
+
+        let config = GridConfig {
+            max_rows: 2,
+            max_columns: 3,
+            fill: GridFill::Columns,
+            output_rules: vec![
+                GridOutputRule {
+                    output: Some("Acer Technologies XB323U TKWEE0018521".to_string()),
+                    max_columns: Some(4),
+                    ..Default::default()
+                },
+                GridOutputRule {
+                    output: Some("Lenovo Group Limited 0x403A".to_string()),
+                    max_columns: Some(2),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            GridShape::for_output_descriptor(&config, Some(&acer_dp7)).max_columns,
+            4
+        );
+        assert_eq!(
+            GridShape::for_output_descriptor(&config, Some(&acer_dp9)).max_columns,
+            4
+        );
+        assert_eq!(GridShape::for_output_descriptor(&config, Some(&laptop)).max_columns, 2);
+    }
+
+    #[test]
+    fn output_rules_match_by_resolution_and_diagonal_with_specificity_priority() {
+        let acer = OutputDescriptor {
+            name: "DP-7".to_string(),
+            make: Some("Acer Technologies".to_string()),
+            model: Some("XB323U".to_string()),
+            serial: Some("TKWEE0018521".to_string()),
+            logical_size: Some((2560, 1440)),
+            physical_size_mm: Some((710, 400)), // ~32.1"
+        };
+        let other_qhd = OutputDescriptor {
+            name: "DP-8".to_string(),
+            make: Some("Dell Inc.".to_string()),
+            model: Some("U2720Q".to_string()),
+            serial: Some("XYZ".to_string()),
+            logical_size: Some((2560, 1440)),
+            physical_size_mm: Some((600, 340)), // ~27.2"
+        };
+        let laptop = OutputDescriptor {
+            name: "eDP-1".to_string(),
+            make: Some("Lenovo Group Limited".to_string()),
+            model: Some("0x403A".to_string()),
+            serial: None,
+            logical_size: Some((1920, 1200)),
+            physical_size_mm: Some((300, 190)), // ~14.0"
+        };
+
+        let config = GridConfig {
+            max_rows: 2,
+            max_columns: 3,
+            fill: GridFill::Columns,
+            output_rules: vec![
+                // General resolution/size rules
+                GridOutputRule {
+                    max_width: Some(1920),
+                    max_diagonal: Some(16.0),
+                    max_columns: Some(2),
+                    ..Default::default()
+                },
+                GridOutputRule {
+                    min_width: Some(2560),
+                    max_columns: Some(3),
+                    fill: Some(GridFill::Rows),
+                    ..Default::default()
+                },
+                // Specific hardware rule beats the general min_width rule even though it appears later
+                GridOutputRule {
+                    output: Some("Acer Technologies XB323U TKWEE0018521".to_string()),
+                    max_columns: Some(4),
+                    fill: Some(GridFill::Snake),
+                    ..Default::default()
+                },
+                // Empty rule (no matchers) must never match anything
+                GridOutputRule {
+                    max_columns: Some(1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            GridShape::for_output_descriptor(&config, Some(&laptop)),
+            shape(2, 2, GridFill::Columns)
+        );
+        assert_eq!(
+            GridShape::for_output_descriptor(&config, Some(&other_qhd)),
+            shape(2, 3, GridFill::Rows)
+        );
+        assert_eq!(
+            GridShape::for_output_descriptor(&config, Some(&acer)),
+            shape(2, 4, GridFill::Snake)
+        );
     }
 }

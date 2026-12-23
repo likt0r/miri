@@ -47,12 +47,12 @@ impl ServiceState {
     // sets workspace layout to scroll if there are already windows on the workspace. meant to be used on service start/restart
     pub fn initialize_workspace_modes(&mut self) {
         for workspace in self.previous_layout.workspaces.values_mut() {
-            if workspace.windows.len() > 0 {
+            if !workspace.windows.is_empty() {
                 workspace.mode = Mode::Scroll;
             }
         }
         for workspace in self.current_layout.workspaces.values_mut() {
-            if workspace.windows.len() > 0 {
+            if !workspace.windows.is_empty() {
                 workspace.mode = Mode::Scroll;
             }
         }
@@ -90,8 +90,9 @@ impl Layout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
 pub enum Mode {
+    #[default]
     Scroll,
     Master,
     Grid,
@@ -112,12 +113,6 @@ impl Mode {
             Mode::Master => "master",
             Mode::Grid => "grid",
         }
-    }
-}
-
-impl Default for Mode {
-    fn default() -> Self {
-        Mode::Scroll
     }
 }
 
@@ -239,10 +234,10 @@ pub fn copy_event_state_to_layout(event_state: &EventStreamState, previous_layou
         }
 
         // if we didnt have any focused window from the previous step, just set the focused workspace to the active workspace. FIXME: there can be multiple active workspaces at once with multiple monitors, so this is unpredictable
-        if focused_workspace_id.is_none() {
-            if let Some(active_workspace) = layout.workspaces.values_mut().find(|workspace| workspace.is_active) {
-                active_workspace.is_focused = true;
-            }
+        if focused_workspace_id.is_none()
+            && let Some(active_workspace) = layout.workspaces.values_mut().find(|workspace| workspace.is_active)
+        {
+            active_workspace.is_focused = true;
         }
     }
 }

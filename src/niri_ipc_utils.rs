@@ -1,6 +1,6 @@
 use niri_ipc::Action;
 use niri_ipc::socket::Socket;
-use niri_ipc::{Request, Response, Window, Workspace, state::EventStreamState};
+use niri_ipc::{Output, Request, Response, Window, Workspace, state::EventStreamState};
 
 pub const SUPPORTED_NIRI_VERSION: &str = "26.04";
 
@@ -104,11 +104,20 @@ pub fn focus_is_unset_or_on_workspace(socket: &mut Socket, workspace_id: u64) ->
         .is_none_or(|focused| focused.workspace_id == Some(workspace_id))
 }
 
+pub fn get_output(socket: &mut Socket, name: &str) -> Option<Output> {
+    let Ok(Ok(Response::Outputs(mut outputs))) = socket.send(Request::Outputs) else {
+        return None;
+    };
+    outputs.remove(name).or_else(|| {
+        outputs
+            .into_iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, output)| output)
+    })
+}
+
 pub fn send_action(socket: &mut Socket, action: Action) {
-    match socket.send(Request::Action(action)).expect("lost connection to niri") {
-        Err(message) => {
-            panic!("Action failed to send: {}", message);
-        }
-        _ => {}
+    if let Err(message) = socket.send(Request::Action(action)).expect("lost connection to niri") {
+        panic!("Action failed to send: {}", message);
     }
 }

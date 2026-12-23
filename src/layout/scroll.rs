@@ -56,6 +56,27 @@ pub fn force_scroll_layout(workspace_windows: Vec<&Window>, socket: &mut Socket,
     }
 }
 
+fn group_workspace_windows_by_column(workspace_windows: &[&Window]) -> BTreeMap<usize, Vec<(usize, u64)>> {
+    let mut columns: BTreeMap<usize, Vec<(usize, u64)>> = BTreeMap::new();
+
+    for window in workspace_windows {
+        if window.is_floating {
+            continue;
+        }
+        let Some((column, row)) = window.layout.pos_in_scrolling_layout else {
+            continue;
+        };
+
+        columns.entry(column).or_default().push((row, window.id));
+    }
+
+    for windows_in_column in columns.values_mut() {
+        windows_in_column.sort_unstable_by_key(|(row, _)| *row);
+    }
+
+    columns
+}
+
 #[cfg(test)]
 mod tests {
     use niri_ipc::WindowLayout;
@@ -96,25 +117,4 @@ mod tests {
         assert_eq!(grouped_windows.get(&1), Some(&vec![(1, 12)]));
         assert_eq!(grouped_windows.get(&2), Some(&vec![(1, 10), (2, 11)]));
     }
-}
-
-fn group_workspace_windows_by_column(workspace_windows: &[&Window]) -> BTreeMap<usize, Vec<(usize, u64)>> {
-    let mut columns: BTreeMap<usize, Vec<(usize, u64)>> = BTreeMap::new();
-
-    for window in workspace_windows {
-        if window.is_floating {
-            continue;
-        }
-        let Some((column, row)) = window.layout.pos_in_scrolling_layout else {
-            continue;
-        };
-
-        columns.entry(column).or_default().push((row, window.id));
-    }
-
-    for windows_in_column in columns.values_mut() {
-        windows_in_column.sort_unstable_by_key(|(row, _)| *row);
-    }
-
-    columns
 }
