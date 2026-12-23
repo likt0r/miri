@@ -12,7 +12,7 @@ use crate::{
         next_workspace::move_to_next_workspace_if_full,
         scroll::force_scroll_layout,
     },
-    service_state::{MiriWindow, MiriWorkspace, Mode},
+    service_state::{MiriWindow, MiriWorkspace, Mode, PendingMoveFocus},
 };
 
 /// How a window came to a workspace.
@@ -26,9 +26,15 @@ pub enum Arrival {
     Tiled,
 }
 
+/// Follow-up work a layout arrangement hands back to the service loop.
+#[derive(Default)]
+pub struct LayoutEffect {
+    pub scroll_back: Option<ScrollBack>,
+    pub pending_move_focus: Option<PendingMoveFocus>,
+}
+
 pub trait WorkspaceLayout {
-    /// Returns a [`ScrollBack`] when an arrangement left the view scrolled and it has to be
-    /// scrolled back once niri settled, see [`ScrollBack`].
+    /// Arranges a newly arrived window and returns any deferred scroll-back or unfocused move focus.
     fn gain_window(
         &self,
         new_window: &Window,
@@ -36,7 +42,7 @@ pub trait WorkspaceLayout {
         config: &MiriConfig,
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
-    ) -> Option<ScrollBack>;
+    ) -> LayoutEffect;
     /// `before` is this workspace as it was before it lost the window (layouts that care about the old order)
     fn lose_window(
         &self,
@@ -55,15 +61,15 @@ impl WorkspaceLayout for MiriWorkspace {
         config: &MiriConfig,
         action_socket: &mut Socket,
         previous_focused_window: Option<&MiriWindow>,
-    ) -> Option<ScrollBack> {
+    ) -> LayoutEffect {
         if new_window.is_floating {
-            return None;
+            return LayoutEffect::default();
         }
 
         match self.mode {
             Mode::Master => {
                 handle_master_gain_window(self, new_window, config, action_socket, previous_focused_window);
-                None
+                LayoutEffect::default()
             }
             Mode::Grid => {
                 // only windows that just opened, or that were moved onto a full grid when
@@ -77,21 +83,30 @@ impl WorkspaceLayout for MiriWorkspace {
                 if when_full == GridWhenFull::NextWorkspace
                     && move_to_next_workspace_if_full(action_socket, self.id, new_window.id, shape.capacity())
                 {
-                    return None;
+                    return LayoutEffect {
+                        scroll_back: None,
+                        pending_move_focus: Some(PendingMoveFocus {
+                            window: new_window.id,
+                            from_workspace: self.id,
+                        }),
+                    };
                 }
-                arrange_grid(
-                    self.id,
-                    self.output.as_deref(),
-                    GridChange::Gained {
-                        window: new_window.id,
-                        focused_before: previous_focused_window.map(|w| w.id),
-                        arrival,
-                    },
-                    &config.grid,
-                    action_socket,
-                )
+                LayoutEffect {
+                    scroll_back: arrange_grid(
+                        self.id,
+                        self.output.as_deref(),
+                        GridChange::Gained {
+                            window: new_window.id,
+                            focused_before: previous_focused_window.map(|w| w.id),
+                            arrival,
+                        },
+                        &config.grid,
+                        action_socket,
+                    ),
+                    pending_move_focus: None,
+                }
             }
-            Mode::Scroll => None,
+            Mode::Scroll => LayoutEffect::default(),
         }
     }
 

@@ -245,6 +245,11 @@ impl MockNiriServer {
 
     fn upsert_window(&self, window: Window) {
         let mut state = self.shared.0.lock().expect("lock");
+        if window.is_focused {
+            for w in &mut state.windows {
+                w.is_focused = false;
+            }
+        }
         if let Some(existing) = state.windows.iter_mut().find(|w| w.id == window.id) {
             *existing = window;
         } else {
@@ -337,7 +342,7 @@ impl MockNiriServer {
 impl Drop for MockNiriServer {
     fn drop(&mut self) {
         {
-            let mut state = self.shared.0.lock().expect("lock");
+            let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
             state.event_clients.clear();
         }
@@ -955,4 +960,264 @@ maximize_single_window = true
             )
         })
     });
+}
+
+#[test]
+fn e2e_snake_2x2_close_third_window_moves_fourth_right_and_scrolls_back_immediately() {
+    let env = TempEnv::new("snake-close");
+    env.write_config(
+        r#"
+[global]
+default_workspace_mode = "grid"
+
+[grid]
+max_rows = 2
+max_columns = 2
+fill = "snake"
+"#,
+    );
+
+    let server = MockNiriServer::start(&env.niri_socket);
+    server.set_outputs(vec![make_output(
+        "DP-7",
+        "Acer Technologies",
+        "XB323U",
+        Some("TKWEE0018521"),
+        (2560, 1440),
+        (710, 400),
+    )]);
+    let workspaces = vec![make_workspace(1, 1, "DP-7", true)];
+    server.set_workspaces(workspaces.clone());
+
+    let mut w1 = make_window(1, 1, (1, 1), false);
+    w1.layout.tile_size = (1270.0, 696.0);
+    let mut w4 = make_window(4, 1, (1, 2), false);
+    w4.layout.tile_size = (1270.0, 696.0);
+    let mut w2 = make_window(2, 1, (2, 1), false);
+    w2.layout.tile_size = (1270.0, 696.0);
+    let mut w3 = make_window(3, 1, (2, 2), true);
+    w3.layout.tile_size = (1270.0, 696.0);
+
+    let initial_windows = vec![w1.clone(), w4.clone(), w2.clone(), w3.clone()];
+    server.set_windows(initial_windows.clone());
+
+    let _service = MiriServiceGuard::spawn(&env, &server);
+    server.emit_event(&Event::WorkspacesChanged { workspaces });
+    server.emit_event(&Event::WindowsChanged {
+        windows: initial_windows,
+    });
+    // Existing windows start in scroll; switch workspace 1 to grid cleanly.
+    wait_for_mode(&env, "scroll");
+    assert!(
+        env.run_cli(&["action", "set-focused-workspace-mode", "grid"])
+            .status
+            .success()
+    );
+    wait_for_mode(&env, "grid");
+
+    // Close window 3 (bottom-right) and move focus to window 2 (column 2):
+    // window 4 (bottom-left) must slide into slot 3 (bottom-right) in 2 right-moves,
+    // and immediate scroll-back (FocusWindow(1) -> FocusWindow(2)) fires without waiting 350ms.
+    server.clear_actions();
+    server.remove_window(3);
+    w2.is_focused = true;
+    server.upsert_window(w2.clone());
+    let start = Instant::now();
+    server.emit_event(&Event::WindowClosed { id: 3 });
+
+    let actions = server.wait_for_actions(Duration::from_secs(5), |actions| {
+        actions
+            .windows(2)
+            .any(|pair| matches!(pair, [Action::FocusWindow { id: 1 }, Action::FocusWindow { id: 2 }]))
+    });
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "expected immediate scroll-back when columns already fit, took {:?}",
+        elapsed
+    );
+    assert_eq!(server.window_columns(1), vec![vec![1], vec![2, 4]]);
+    let consume_actions: Vec<(&str, Option<u64>)> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::ConsumeOrExpelWindowLeft { id } => Some(("left", *id)),
+            Action::ConsumeOrExpelWindowRight { id } => Some(("right", *id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(consume_actions, vec![("right", Some(4)), ("right", Some(4))]);
+}
+
+#[test]
+fn e2e_scroll_back_fires_on_resize_event_before_timeout() {
+    let env = TempEnv::new("scroll-resize-event");
+    env.write_config(
+        r#"
+[global]
+default_workspace_mode = "grid"
+
+[grid]
+max_rows = 2
+max_columns = 3
+fill = "columns"
+"#,
+    );
+
+    let server = MockNiriServer::start(&env.niri_socket);
+    server.set_outputs(vec![make_output(
+        "DP-7",
+        "Acer Technologies",
+        "XB323U",
+        Some("TKWEE0018521"),
+        (2560, 1440),
+        (710, 400),
+    )]);
+    let workspaces = vec![make_workspace(1, 1, "DP-7", true)];
+    server.set_workspaces(workspaces.clone());
+
+    let _service = MiriServiceGuard::spawn(&env, &server);
+    server.emit_event(&Event::WorkspacesChanged { workspaces });
+    server.emit_event(&Event::WindowsChanged { windows: vec![] });
+    wait_for_mode(&env, "grid");
+
+    // Open windows 1 and 2 at 50% width (1270px each). Window 2 fits immediately (2540 <= 2560),
+    // so wait for its immediate scroll-back to finish before testing window 3.
+    let mut w1 = make_window(1, 1, (1, 1), false);
+    w1.layout.tile_size = (1270.0, 1396.0);
+    server.upsert_window(w1.clone());
+    server.emit_event(&Event::WindowOpenedOrChanged { window: w1 });
+    server.wait_for_actions(Duration::from_secs(5), |actions| {
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::ResetWindowHeight { id: Some(1) }))
+    });
+
+    let mut w2 = make_window(2, 1, (2, 1), true);
+    w2.layout.tile_size = (1270.0, 1396.0);
+    server.upsert_window(w2.clone());
+    server.emit_event(&Event::WindowOpenedOrChanged { window: w2 });
+    server.wait_for_actions(Duration::from_secs(5), |actions| {
+        actions
+            .windows(2)
+            .any(|pair| matches!(pair, [Action::FocusWindow { id: 1 }, Action::FocusWindow { id: 2 }]))
+    });
+
+    // Open window 3 at old 50% width (3 * 1270 = 3810 > 2560): scroll-back waits for resize commit.
+    server.clear_actions();
+    let mut w3 = make_window(3, 1, (3, 1), true);
+    w3.layout.tile_size = (1270.0, 1396.0);
+    server.upsert_window(w3.clone());
+    server.emit_event(&Event::WindowOpenedOrChanged { window: w3.clone() });
+    let arrange_actions = server.wait_for_actions(Duration::from_secs(5), |actions| {
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::ResetWindowHeight { id: Some(3) }))
+    });
+    assert!(
+        !arrange_actions
+            .iter()
+            .any(|a| matches!(a, Action::FocusWindow { id: 1 })),
+        "scroll-back must wait while columns still exceed output width"
+    );
+
+    // Clients commit their new 33.3% widths (845px each -> 2535 <= 2560): scroll-back fires immediately.
+    let mut shrunk_changes = Vec::new();
+    for (col, id) in [(1, 1u64), (2, 2), (3, 3)] {
+        let mut w = make_window(id, 1, (col, 1), id == 3);
+        w.layout.tile_size = (845.0, 1396.0);
+        server.upsert_window(w.clone());
+        shrunk_changes.push((id, w.layout));
+    }
+    let start = Instant::now();
+    server.emit_event(&Event::WindowLayoutsChanged {
+        changes: shrunk_changes,
+    });
+    server.wait_for_actions(Duration::from_secs(5), |actions| {
+        actions
+            .windows(2)
+            .any(|pair| matches!(pair, [Action::FocusWindow { id: 1 }, Action::FocusWindow { id: 3 }]))
+    });
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "scroll-back should fire right on WindowLayoutsChanged instead of waiting 350ms"
+    );
+}
+
+#[test]
+fn e2e_next_workspace_overflow_moves_unfocused_then_focuses_after_arrange() {
+    let env = TempEnv::new("next-ws-unfocused");
+    env.write_config(
+        r#"
+[global]
+default_workspace_mode = "grid"
+
+[grid]
+max_rows = 1
+max_columns = 2
+when_full = "next-workspace"
+"#,
+    );
+
+    let server = MockNiriServer::start(&env.niri_socket);
+    let workspaces = vec![
+        make_workspace(1, 1, "eDP-1", true),
+        make_workspace(2, 2, "eDP-1", false),
+    ];
+    server.set_workspaces(workspaces.clone());
+
+    let _service = MiriServiceGuard::spawn(&env, &server);
+    server.emit_event(&Event::WorkspacesChanged { workspaces });
+    server.emit_event(&Event::WindowsChanged { windows: vec![] });
+    wait_for_mode(&env, "grid");
+
+    // Fill workspace 1 to capacity (2 windows).
+    for (col, id) in [(1, 10u64), (2, 11)] {
+        let w = make_window(id, 1, (col, 1), id == 11);
+        server.upsert_window(w.clone());
+        server.emit_event(&Event::WindowOpenedOrChanged { window: w });
+        server.wait_for_actions(Duration::from_secs(5), |actions| {
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::ResetWindowHeight { id: Some(wid) } if *wid == id))
+        });
+    }
+
+    // Opening window 12 overflows to workspace 2 with focus: false.
+    server.clear_actions();
+    let w12_ws1 = make_window(12, 1, (3, 1), true);
+    server.upsert_window(w12_ws1.clone());
+    server.emit_event(&Event::WindowOpenedOrChanged { window: w12_ws1 });
+    server.wait_for_actions(Duration::from_secs(5), |actions| {
+        actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::MoveWindowToWorkspace {
+                    window_id: Some(12),
+                    reference: niri_ipc::WorkspaceReferenceArg::Id(2),
+                    focus: false,
+                }
+            )
+        })
+    });
+
+    // Window 12 lands on workspace 2 while focus is still on workspace 1 (window 11):
+    // miri arranges workspace 2 first, then focuses window 12.
+    server.clear_actions();
+    let w11_focused = make_window(11, 1, (2, 1), true);
+    server.upsert_window(w11_focused);
+    let w12_ws2 = make_window(12, 2, (1, 1), false);
+    server.upsert_window(w12_ws2.clone());
+    server.emit_event(&Event::WindowOpenedOrChanged { window: w12_ws2 });
+    let actions = server.wait_for_actions(Duration::from_secs(5), |actions| {
+        actions.iter().any(|a| matches!(a, Action::FocusWindow { id: 12 }))
+    });
+    let reset_pos = actions
+        .iter()
+        .position(|a| matches!(a, Action::ResetWindowHeight { id: Some(12) }))
+        .expect("target workspace arranged before focus");
+    let focus_pos = actions
+        .iter()
+        .position(|a| matches!(a, Action::FocusWindow { id: 12 }))
+        .expect("moved window focused after arrange");
+    assert!(reset_pos < focus_pos);
 }

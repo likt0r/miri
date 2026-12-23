@@ -61,14 +61,13 @@ pub fn get_windows_on_focused_workspace(event_state: &EventStreamState) -> Optio
     Some(workspace_windows)
 }
 
-/// True while one of the workspace's tiled windows covers clearly more width than all the others.
+/// True while one of the workspace's tiled windows covers clearly more width than all the others
+/// (or nearly the full output width when multiple tiled windows exist).
 ///
 /// niri does not report a fullscreen flag, but a fullscreened window tiles the whole output while
-/// grid columns only share it, so a window much wider than the next-widest one is fullscreen.
-pub fn has_fullscreen_window(socket: &mut Socket, workspace_id: u64) -> bool {
-    let Ok(Ok(Response::Windows(windows))) = socket.send(Request::Windows) else {
-        return false;
-    };
+/// grid columns only share it, so a window much wider than the next-widest one (or covering >= 92%
+/// of the output while sharing the workspace with other tiled windows) is fullscreen.
+pub fn windows_have_fullscreen(windows: &[Window], workspace_id: u64, output_width: Option<f64>) -> bool {
     let mut widths: Vec<f64> = windows
         .iter()
         .filter(|window| window.workspace_id == Some(workspace_id) && !window.is_floating)
@@ -78,8 +77,35 @@ pub fn has_fullscreen_window(socket: &mut Socket, workspace_id: u64) -> bool {
     match widths.split_first() {
         // a lone window cannot have drifted into a wrong arrangement worth fixing
         None => false,
-        Some((widest, rest)) => rest.first().is_none_or(|second| *widest > 1.5 * *second),
+        Some((widest, rest)) => {
+            if rest.is_empty() {
+                return true;
+            }
+            if let Some(out_w) = output_width
+                && out_w > 0.0
+                && *widest >= 0.92 * out_w
+            {
+                return true;
+            }
+            *widest > 1.5 * rest[0]
+        }
     }
+}
+
+pub fn event_state_has_fullscreen_window(
+    event_state: &EventStreamState,
+    workspace_id: u64,
+    output_width: Option<f64>,
+) -> bool {
+    let windows: Vec<Window> = event_state.windows.windows.values().cloned().collect();
+    windows_have_fullscreen(&windows, workspace_id, output_width)
+}
+
+pub fn has_fullscreen_window(socket: &mut Socket, workspace_id: u64, output_width: Option<f64>) -> bool {
+    let Ok(Ok(Response::Windows(windows))) = socket.send(Request::Windows) else {
+        return false;
+    };
+    windows_have_fullscreen(&windows, workspace_id, output_width)
 }
 
 pub fn get_focused_window_id(action_socket: &mut Socket) -> Option<u64> {
@@ -119,5 +145,48 @@ pub fn get_output(socket: &mut Socket, name: &str) -> Option<Output> {
 pub fn send_action(socket: &mut Socket, action: Action) {
     if let Err(message) = socket.send(Request::Action(action)).expect("lost connection to niri") {
         panic!("Action failed to send: {}", message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use niri_ipc::WindowLayout;
+
+    use super::*;
+
+    fn tiled_window(id: u64, width: f64) -> Window {
+        Window {
+            id,
+            title: None,
+            app_id: None,
+            pid: None,
+            workspace_id: Some(1),
+            is_focused: false,
+            is_floating: false,
+            is_urgent: false,
+            layout: WindowLayout {
+                pos_in_scrolling_layout: Some((1, 1)),
+                tile_size: (width, 700.0),
+                window_size: (width as i32, 700),
+                tile_pos_in_workspace_view: None,
+                window_offset_in_tile: (0.0, 0.0),
+            },
+            focus_timestamp: None,
+        }
+    }
+
+    #[test]
+    fn windows_have_fullscreen_detects_ratio_and_output_width() {
+        let normal = vec![tiled_window(1, 1270.0), tiled_window(2, 1270.0)];
+        assert!(!windows_have_fullscreen(&normal, 1, Some(2560.0)));
+
+        // Fullscreen window alongside a 70% column: ratio 1.43 < 1.5, but output width catches it
+        let fs_near_output = vec![tiled_window(1, 2560.0), tiled_window(2, 1800.0)];
+        assert!(!windows_have_fullscreen(&fs_near_output, 1, None));
+        assert!(windows_have_fullscreen(&fs_near_output, 1, Some(2560.0)));
+
+        // Fallback ratio still works without output width
+        let fs_ratio = vec![tiled_window(1, 2560.0), tiled_window(2, 1270.0)];
+        assert!(windows_have_fullscreen(&fs_ratio, 1, None));
     }
 }
