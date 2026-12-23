@@ -68,7 +68,7 @@ impl WorkspaceLayout for MiriWorkspace {
             Mode::Grid => {
                 // only windows that just opened, or that were moved onto a full grid when
                 // `when_full_on_move` says so, move on: a window moved onto a grid with room stays
-                let shape = GridShape::for_output(&config.grid, self.output.as_deref());
+                let shape = GridShape::for_live_output(&config.grid, self.output.as_deref(), action_socket);
                 let when_full = match arrival {
                     Arrival::Opened => shape.when_full,
                     Arrival::MovedIn => shape.when_full_on_move,
