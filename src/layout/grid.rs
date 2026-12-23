@@ -411,9 +411,13 @@ fn find(columns: &Columns, id: u64) -> Option<(usize, usize)> {
 ///
 /// Columns left of the first difference are final. For the first wrong slot (column i, row r):
 /// - windows below row r in column i are expelled to the right, bottom first,
-/// - then the window that belongs in the slot moves left: alone in a column it joins the column to its left
-///   (at the bottom), sharing a column it is expelled into a new column to the left. Repeated, that brings it
-///   either alone into column i (row 0) or to the bottom of column i (row r > 0).
+/// - any extra windows left below `wanted.len()` in column i are expelled to the right before moving
+///   on to column i + 1, so later columns never drag a window leftward across finalized columns,
+/// - when column i holds a lone stray window `x` and column i + 1 already matches `wanted`'s prefix
+///   with `x` at the bottom, consuming `x` right completes column i in one move without disturbing
+///   column i + 1,
+/// - otherwise the window that belongs in the slot moves left: alone in a column it joins the column
+///   to its left (at the bottom), sharing a column it is expelled into a new column to the left.
 pub fn next_step(current: &Columns, target: &Columns) -> Option<(u64, Direction)> {
     for (column, wanted) in target.iter().enumerate() {
         for (row, id) in wanted.iter().enumerate() {
@@ -431,7 +435,27 @@ pub fn next_step(current: &Columns, target: &Columns) -> Option<(u64, Direction)
 
             // a window that niri no longer shows can't be placed, skip it
             find(current, *id)?;
+
+            // Direct right-consume shortcut: avoids dragging a stray window left across finalized
+            // columns or shuffling the neighboring column when one right-consume finishes the column.
+            if row == 0
+                && let Some(here) = here
+                && here.len() == 1
+                && let Some(next_col) = current.get(column + 1)
+                && next_col.len() + 1 == wanted.len()
+                && wanted[..next_col.len()] == next_col[..]
+                && wanted[next_col.len()] == here[0]
+            {
+                return Some((here[0], Direction::Right));
+            }
+
             return Some((*id, Direction::Left));
+        }
+
+        if let Some(here) = current.get(column)
+            && here.len() > wanted.len()
+        {
+            return Some((here[here.len() - 1], Direction::Right));
         }
     }
     None
@@ -578,6 +602,48 @@ pub fn arrange_order(shape: &GridShape, current: &Columns, change: &GridChange) 
     }
 }
 
+/// True when the sum of column `tile_size.0` values across `target` fits within `output_width`
+/// (with a small tolerance for rounding; gaps and struts only shrink the tile sum below `output_width`).
+pub fn columns_fit_output(windows: &[niri_ipc::Window], target: &Columns, output_width: f64) -> bool {
+    if output_width <= 0.0 || target.is_empty() {
+        return false;
+    }
+    let mut total = 0.0;
+    for column in target {
+        let Some(rep) = column.first() else {
+            continue;
+        };
+        let Some(window) = windows.iter().find(|w| w.id == *rep) else {
+            return false;
+        };
+        if window.layout.tile_size.0 <= 0.0 {
+            return false;
+        }
+        total += window.layout.tile_size.0;
+    }
+    total <= output_width + 2.0
+}
+
+fn live_output_width(output: Option<&str>, socket: &mut Socket) -> Option<f64> {
+    let name = output?;
+    let info = get_output(socket, name)?;
+    OutputDescriptor::from_niri_output(&info)
+        .logical_size
+        .map(|(w, _)| f64::from(w))
+}
+
+fn workspace_windows(socket: &mut Socket, workspace_id: u64) -> Option<Vec<niri_ipc::Window>> {
+    let Ok(Ok(Response::Windows(windows))) = socket.send(Request::Windows) else {
+        return None;
+    };
+    Some(
+        windows
+            .into_iter()
+            .filter(|w| w.workspace_id == Some(workspace_id) && !w.is_floating)
+            .collect(),
+    )
+}
+
 pub fn arrange_grid(
     workspace_id: u64,
     output: Option<&str>,
@@ -597,6 +663,24 @@ pub fn arrange_grid(
 
     let target = shape.physical_target(&arrange_order(&shape, &columns, &change));
     let focused = focused_window_id(socket);
+    let width = shape.column_width_percentage(target.len());
+
+    // When the grid gains columns and existing columns need to shrink (e.g. 50% -> 33%), send
+    // SetWindowWidth before ConsumeOrExpel so Wayland clients start redrawing at the narrower
+    // width immediately in parallel with column arrangement.
+    if !matches!(change, GridChange::Reconcile { .. }) && target.len() > columns.len() {
+        for column in &columns {
+            if let Some(first) = column.first() {
+                send_action(
+                    socket,
+                    Action::SetWindowWidth {
+                        id: Some(*first),
+                        change: SizeChange::SetProportion(width),
+                    },
+                );
+            }
+        }
+    }
 
     // every step moves a window by at most one column, so this bound is generous
     let mut current = columns;
@@ -625,7 +709,6 @@ pub fn arrange_grid(
         return None;
     }
 
-    let width = shape.column_width_percentage(target.len());
     for column in &target {
         send_action(
             socket,
@@ -646,16 +729,27 @@ pub fn arrange_grid(
         // Only on the focused workspace, focusing a window elsewhere would switch workspaces.
         let focused_column = target.iter().position(|column| column.contains(&focused));
         if target.len() <= shape.max_columns && focused_column.is_some_and(|column| column > 0) {
-            // Niri animates the layout changes the steps above just made, and a focus action evaluated
-            // against geometry mid-animation leaves the view on the stale scroll offset. The animation
-            // has no observable end over IPC, so the scroll-back is handed to the caller instead of
-            // sleeping here: the main loop fires it once things have had time to settle, and only
-            // while [`scroll_back_still_valid`] says nothing has changed in the meantime.
+            let output_width = live_output_width(output, socket);
+            // If all target columns already fit within the output width (e.g. a window joined an
+            // existing column so no column had to shrink), scroll back immediately on frame 0 so
+            // niri cancels the rightward scroll before it becomes visible.
+            if let Some(out_w) = output_width
+                && let Some(ws_windows) = workspace_windows(socket, workspace_id)
+                && columns_fit_output(&ws_windows, &target, out_w)
+            {
+                send_action(socket, Action::FocusWindow { id: target[0][0] });
+                send_action(socket, Action::FocusWindow { id: focused });
+                return None;
+            }
+            // Otherwise columns are still resizing; hand the scroll-back to the main loop, which
+            // fires it as soon as WindowLayoutsChanged reports the shrunk tile_size.0 (or on the
+            // safety fallback deadline).
             return Some(ScrollBack {
                 workspace_id,
                 focused,
                 first: target[0][0],
                 target,
+                output_width,
             });
         } else if focused_window_id(socket) != Some(focused) {
             send_action(socket, Action::FocusWindow { id: focused });
@@ -664,8 +758,9 @@ pub fn arrange_grid(
     None
 }
 
-/// A scroll-back that could not run immediately because niri is still animating the arrangement.
-/// The main loop fires it after things have settled, but only while nothing has changed in between.
+/// A scroll-back waiting for resizing columns to commit their narrower `tile_size.0`.
+/// The main loop fires it as soon as `WindowLayoutsChanged` shows every column fits on screen
+/// (or on [`SCROLL_SETTLE`] as a fallback), and only while nothing has changed in between.
 #[derive(Debug, Clone)]
 pub struct ScrollBack {
     pub workspace_id: u64,
@@ -675,6 +770,8 @@ pub struct ScrollBack {
     pub first: u64,
     /// the arrangement the scroll-back was planned against
     pub target: Columns,
+    /// logical width of the output, used to detect when columns have finished shrinking
+    pub output_width: Option<f64>,
 }
 
 /// True while a [`ScrollBack`] is still both safe and wanted: the window that should regain focus
@@ -684,8 +781,8 @@ pub fn scroll_back_still_valid(socket: &mut Socket, scroll_back: &ScrollBack) ->
         && tiled_columns(socket, scroll_back.workspace_id).as_ref() == Some(&scroll_back.target)
 }
 
-/// How long after an arrangement its [`ScrollBack`] may fire: long enough for niri to finish
-/// animating the layout changes, see the scroll-back trick in [`arrange_grid`].
+/// Safety fallback deadline for [`ScrollBack`] when a client is slow to commit a resize or output
+/// width is unknown; in the normal case `WindowLayoutsChanged` triggers scroll-back much sooner.
 pub const SCROLL_SETTLE: Duration = Duration::from_millis(350);
 
 #[cfg(test)]
@@ -1366,5 +1463,73 @@ mod tests {
             GridShape::for_output_descriptor(&config, Some(&acer)),
             shape(2, 4, GridFill::Snake)
         );
+    }
+
+    #[test]
+    fn snake_2x2_closing_third_window_moves_fourth_right_in_two_steps() {
+        let grid = shape(2, 2, GridFill::Snake);
+        let before = vec![vec![1, 4], vec![2, 3]];
+        let current = vec![vec![1, 4], vec![2]];
+        let order = arrange_order(&grid, &current, &GridChange::Lost { before: Some(&before) });
+        assert_eq!(order, vec![1, 2, 4]);
+        let target = grid.physical_target(&order);
+        assert_eq!(target, vec![vec![1], vec![2, 4]]);
+
+        // Window 4 moves directly right into column 2 in 2 steps without disturbing 1 or 2.
+        let step1 = next_step(&current, &target);
+        assert_eq!(step1, Some((4, Direction::Right)));
+        let mut cols = current.clone();
+        simulate(&mut cols, 4, Direction::Right);
+        assert_eq!(cols, vec![vec![1], vec![4], vec![2]]);
+
+        let step2 = next_step(&cols, &target);
+        assert_eq!(step2, Some((4, Direction::Right)));
+        simulate(&mut cols, 4, Direction::Right);
+        assert_eq!(cols, target);
+        assert_eq!(next_step(&cols, &target), None);
+    }
+
+    #[test]
+    fn snake_4x4_closing_third_window_preserves_snake_order() {
+        let grid = shape(4, 4, GridFill::Snake);
+        let before = grid.physical_target(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(before, vec![vec![1, 8], vec![2, 7], vec![3, 6], vec![4, 5]]);
+        // Window 3 closes
+        let current = vec![vec![1, 8], vec![2, 7], vec![6], vec![4, 5]];
+        let order = arrange_order(&grid, &current, &GridChange::Lost { before: Some(&before) });
+        assert_eq!(order, vec![1, 2, 4, 5, 6, 7, 8]);
+        let target = grid.physical_target(&order);
+        assert_eq!(target, vec![vec![1], vec![2, 8], vec![4, 7], vec![5, 6]]);
+        let (arranged, steps) = arrange_simulated(current, &target);
+        assert_eq!(arranged, target);
+        assert_eq!(steps, 8);
+    }
+
+    #[test]
+    fn columns_fit_output_detects_shrinking_vs_ready_columns() {
+        let make_win = |id: u64, width: f64| niri_ipc::Window {
+            id,
+            title: None,
+            app_id: None,
+            pid: None,
+            workspace_id: Some(1),
+            is_focused: false,
+            is_floating: false,
+            is_urgent: false,
+            layout: niri_ipc::WindowLayout {
+                pos_in_scrolling_layout: Some((1, 1)),
+                tile_size: (width, 700.0),
+                window_size: (width as i32, 700),
+                tile_pos_in_workspace_view: None,
+                window_offset_in_tile: (0.0, 0.0),
+            },
+            focus_timestamp: None,
+        };
+        let target = vec![vec![1], vec![2], vec![3]];
+        let old_widths = vec![make_win(1, 1270.0), make_win(2, 1270.0), make_win(3, 1270.0)];
+        assert!(!columns_fit_output(&old_widths, &target, 2560.0));
+
+        let shrunk = vec![make_win(1, 845.0), make_win(2, 845.0), make_win(3, 845.0)];
+        assert!(columns_fit_output(&shrunk, &target, 2560.0));
     }
 }

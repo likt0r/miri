@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use niri_ipc::state::{EventStreamState, EventStreamStatePart};
 use niri_ipc::{Action, Event};
 use niri_ipc::{Request, socket::Socket};
@@ -9,14 +11,15 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, unbounded_ch
 use crate::config::MiriConfig;
 use crate::ipc::{Command, IPCMessage, IPCMessageContainer, MiriAction, MiriGet};
 use crate::layout::grid::{
-    Columns, GridChange, SCROLL_SETTLE, ScrollBack, arrange_grid, columns_of, scroll_back_still_valid,
+    Columns, GridChange, OutputDescriptor, SCROLL_SETTLE, ScrollBack, arrange_grid, columns_fit_output, columns_of,
+    scroll_back_still_valid,
 };
 use crate::layout::{Arrival, WorkspaceLayout};
 use crate::miri_overrides::handle_override;
 use crate::miri_socket::{MiriListener, MiriSocket};
 use crate::niri_ipc_utils::{
-    focus_is_unset_or_on_workspace, get_windows_on_focused_workspace, has_fullscreen_window, send_action,
-    warn_if_version_mismatch,
+    event_state_has_fullscreen_window, focus_is_unset_or_on_workspace, get_output, get_windows_on_focused_workspace,
+    has_fullscreen_window, send_action, warn_if_version_mismatch,
 };
 use crate::niri_socket::NiriSocket;
 use crate::service_state::{Mode, ServiceState, copy_event_state_to_layout};
@@ -221,20 +224,22 @@ async fn run_niri_event_listener(tx: Sender<MiriEvent>) {
 }
 
 /// How long layout changes on a workspace must stay quiet before its grid is checked for drift.
-/// Long enough to outlast a fullscreen transition, short enough to not notice.
-const RECONCILE_DEBOUNCE: tokio::time::Duration = tokio::time::Duration::from_millis(500);
-
-/// Delay before re-checking a workspace whose grid check was skipped because a window was still
-/// fullscreen. Short, so the grid is restored as soon as niri settles after a fullscreen exit;
-/// while the window stays fullscreen the check keeps finding it and the retry just cycles.
-const RECONCILE_RETRY: tokio::time::Duration = tokio::time::Duration::from_millis(100);
+/// Short enough that fullscreen exits snap right back into the grid, long enough to span a
+/// split layout/resize burst.
+const RECONCILE_DEBOUNCE: tokio::time::Duration = tokio::time::Duration::from_millis(150);
 
 /// (check deadline, workspace id, columns from before the drift, whether the burst was a
 /// fullscreen cycle) of grid workspaces whose layout changes are waiting to be checked.
 type PendingReconciles = Vec<(tokio::time::Instant, u64, Option<Columns>, bool)>;
 
-/// Scroll-backs waiting for niri to settle, see [`ScrollBack`]. A new arrangement of the same
-/// workspace replaces the pending one; when due, it fires only if nothing has changed since.
+/// Grid workspaces paused while a window on them is fullscreen, mapped to the columns from before
+/// fullscreen began and the output's logical width. Re-checked purely on `WindowLayoutsChanged`
+/// (zero polling while fullscreen).
+type FullscreenPaused = HashMap<u64, (Option<Columns>, Option<f64>)>;
+
+/// Scroll-backs waiting for resizing columns to commit their narrower `tile_size.0`, see
+/// [`ScrollBack`]. Fired immediately when `WindowLayoutsChanged` shows the columns fit on screen,
+/// or on the fallback deadline otherwise.
 type PendingScrollBacks = Vec<(tokio::time::Instant, ScrollBack)>;
 
 fn schedule_scroll_back(pending: &mut PendingScrollBacks, scroll_back: Option<ScrollBack>) {
@@ -246,12 +251,51 @@ fn schedule_scroll_back(pending: &mut PendingScrollBacks, scroll_back: Option<Sc
     pending.push((tokio::time::Instant::now() + SCROLL_SETTLE, scroll_back));
 }
 
+fn fire_scroll_back_if_valid(action_socket: &mut Socket, scroll_back: &ScrollBack) {
+    if scroll_back_still_valid(action_socket, scroll_back) {
+        send_action(action_socket, Action::FocusWindow { id: scroll_back.first });
+        send_action(
+            action_socket,
+            Action::FocusWindow {
+                id: scroll_back.focused,
+            },
+        );
+    }
+}
+
+fn flush_ready_scroll_backs(
+    event_state: &EventStreamState,
+    action_socket: &mut Socket,
+    scroll_backs: &mut PendingScrollBacks,
+) {
+    if scroll_backs.is_empty() {
+        return;
+    }
+    let windows: Vec<niri_ipc::Window> = event_state.windows.windows.values().cloned().collect();
+    let mut ready = Vec::new();
+    scroll_backs.retain(|(_, sb)| {
+        let fits = sb
+            .output_width
+            .is_some_and(|out_w| columns_fit_output(&windows, &sb.target, out_w));
+        if fits {
+            ready.push(sb.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for scroll_back in ready {
+        fire_scroll_back_if_valid(action_socket, &scroll_back);
+    }
+}
+
 fn handle_niri_event(
     event: Event,
     event_state: &mut EventStreamState,
     service_state: &mut ServiceState,
     action_socket: &mut Socket,
     pending: &mut PendingReconciles,
+    fullscreen_paused: &mut FullscreenPaused,
     scroll_backs: &mut PendingScrollBacks,
 ) {
     std::mem::swap(&mut service_state.previous_layout, &mut service_state.current_layout);
@@ -295,22 +339,24 @@ fn handle_niri_event(
                 // a pending drift check would rebuild around columns from before this window:
                 // the layout events of the gain flow schedule a fresh check
                 pending.retain(|(_, id, ..)| *id != window_workspace_id);
+                fullscreen_paused.remove(&window_workspace_id);
                 let previous_focused_window = service_state
                     .previous_layout
                     .workspaces
                     .get(&window_workspace_id)
                     .and_then(|workspace| workspace.get_focused_window());
 
-                schedule_scroll_back(
-                    scroll_backs,
-                    current_workspace.gain_window(
-                        window,
-                        Arrival::Opened,
-                        &service_state.config,
-                        action_socket,
-                        previous_focused_window,
-                    ),
+                let effect = current_workspace.gain_window(
+                    window,
+                    Arrival::Opened,
+                    &service_state.config,
+                    action_socket,
+                    previous_focused_window,
                 );
+                if let Some(pending_move) = effect.pending_move_focus {
+                    service_state.pending_move_focus = Some(pending_move);
+                }
+                schedule_scroll_back(scroll_backs, effect.scroll_back);
                 return;
             };
 
@@ -319,6 +365,8 @@ fn handle_niri_event(
             if previous_workspace.id != current_workspace.id {
                 println!("[EVENT]: window moved to new workspace");
                 pending.retain(|(_, id, ..)| *id != previous_workspace.id && *id != current_workspace.id);
+                fullscreen_paused.remove(&previous_workspace.id);
+                fullscreen_paused.remove(&current_workspace.id);
                 // get the state of the workspace the window left, but on the current state
                 if let Some(left_workspace_current_state) =
                     service_state.current_layout.workspaces.get(&previous_workspace.id)
@@ -332,16 +380,18 @@ fn handle_niri_event(
                         ),
                     );
                 }
-                schedule_scroll_back(
-                    scroll_backs,
-                    current_workspace.gain_window(window, Arrival::MovedIn, &service_state.config, action_socket, None),
-                );
-                // A grid override moved this window here without following focus (focusing it mid
-                // transition is what left the view on a stale scroll offset). The layout is
-                // arranged now and the window is visible where it belongs, so focus it: the user
-                // follows the window without the view ever scrolling. Only if focus is still on
-                // the workspace the window came from, so nothing the user grabbed in the meantime
-                // is stolen back.
+                let effect =
+                    current_workspace.gain_window(window, Arrival::MovedIn, &service_state.config, action_socket, None);
+                if let Some(pending_move) = effect.pending_move_focus {
+                    service_state.pending_move_focus = Some(pending_move);
+                }
+                schedule_scroll_back(scroll_backs, effect.scroll_back);
+                // A grid override (or next-workspace overflow) moved this window here without
+                // following focus (focusing it mid transition is what left the view on a stale
+                // scroll offset). The layout is arranged now and the window is visible where it
+                // belongs, so focus it: the user follows the window without the view ever
+                // scrolling. Only if focus is still on the workspace the window came from, so
+                // nothing the user grabbed in the meantime is stolen back.
                 if service_state
                     .pending_move_focus
                     .as_ref()
@@ -364,19 +414,19 @@ fn handle_niri_event(
                 match (previous_window.is_floating, window.is_floating) {
                     (true, false) => {
                         pending.retain(|(_, id, ..)| *id != window_workspace_id);
-                        schedule_scroll_back(
-                            scroll_backs,
-                            current_workspace.gain_window(
-                                window,
-                                Arrival::Tiled,
-                                &service_state.config,
-                                action_socket,
-                                previous_workspace.get_focused_window(),
-                            ),
-                        )
+                        fullscreen_paused.remove(&window_workspace_id);
+                        let effect = current_workspace.gain_window(
+                            window,
+                            Arrival::Tiled,
+                            &service_state.config,
+                            action_socket,
+                            previous_workspace.get_focused_window(),
+                        );
+                        schedule_scroll_back(scroll_backs, effect.scroll_back);
                     }
                     (false, true) => {
                         pending.retain(|(_, id, ..)| *id != window_workspace_id);
+                        fullscreen_paused.remove(&window_workspace_id);
                         schedule_scroll_back(
                             scroll_backs,
                             current_workspace.lose_window(
@@ -405,6 +455,7 @@ fn handle_niri_event(
             }
             if let Some(current_workspace) = service_state.current_layout.workspaces.get(&previous_workspace.id) {
                 pending.retain(|(_, id, ..)| *id != previous_workspace.id);
+                fullscreen_paused.remove(&previous_workspace.id);
                 schedule_scroll_back(
                     scroll_backs,
                     current_workspace.lose_window(Some(previous_workspace), &service_state.config, action_socket),
@@ -415,6 +466,10 @@ fn handle_niri_event(
             println!("[EVENT]: windows changed");
         }
         niri_ipc::Event::WindowLayoutsChanged { changes } => {
+            // If any pending scroll-back was waiting for clients to commit narrower tile widths,
+            // fire it immediately as soon as the live widths fit on screen.
+            flush_ready_scroll_backs(event_state, action_socket, scroll_backs);
+
             // niri reshuffles tiled windows without an open/close/floating event too: after a
             // fullscreen round trip the window stays in a column of its own and the grid would
             // silently drift into a scroll-like arrangement. Schedule a check of the grids the
@@ -435,11 +490,19 @@ fn handle_niri_event(
             }
             let deadline = tokio::time::Instant::now() + RECONCILE_DEBOUNCE;
             for workspace_id in grid_workspaces {
+                // If this workspace was parked in fullscreen, stay parked with zero polling while
+                // fullscreen is still active; once it ends, schedule a trusted reconcile with the
+                // pre-fullscreen column order preserved.
+                if let Some((_, paused_output_width)) = fullscreen_paused.get(&workspace_id).cloned() {
+                    if event_state_has_fullscreen_window(event_state, workspace_id, paused_output_width) {
+                        continue;
+                    }
+                    let before = fullscreen_paused.remove(&workspace_id).and_then(|(b, _)| b);
+                    pending.retain(|(_, id, ..)| *id != workspace_id);
+                    pending.push((deadline, workspace_id, before, true));
+                    continue;
+                }
                 if let Some(entry) = pending.iter_mut().find(|(_, id, ..)| *id == workspace_id) {
-                    // still the same burst: wait for niri to settle again but keep the columns
-                    // from before the drift. A fast retry (fullscreen guard) must not be pushed
-                    // back: the exit events of the fullscreen toggle arrive right when the
-                    // retries are about to catch the restored layout.
                     entry.0 = entry.0.min(deadline);
                     continue;
                 }
@@ -460,30 +523,32 @@ fn handle_niri_event(
 
 /// Pull a grid workspace back into its grid once its layout has gone quiet: after a fullscreen
 /// round trip niri leaves the window in a column of its own, which looks like scroll mode.
-/// Does nothing while a window on the workspace is fullscreen, where niri parks it in a column
-/// of its own on purpose.
+/// Does nothing while a window on the workspace is fullscreen, parking the workspace until
+/// `WindowLayoutsChanged` signals fullscreen ended (no 100ms polling).
 fn reconcile_workspace(
     workspace_id: u64,
     before: Option<&Columns>,
     trust_before: bool,
     service_state: &ServiceState,
     action_socket: &mut Socket,
-    pending: &mut PendingReconciles,
+    fullscreen_paused: &mut FullscreenPaused,
 ) -> Option<ScrollBack> {
     let workspace = service_state.current_layout.workspaces.get(&workspace_id)?;
     if workspace.mode != Mode::Grid {
         return None;
     }
-    if has_fullscreen_window(action_socket, workspace_id) {
-        // still fullscreen, or niri has not restored the tiled size yet after the exit event:
-        // check again quickly once things settle. Having seen fullscreen, the burst gets the
-        // order from before the drift, even if the layout ends up looking like a grid.
-        pending.push((
-            tokio::time::Instant::now() + RECONCILE_RETRY,
-            workspace_id,
-            before.cloned(),
-            true,
-        ));
+    let output_width = workspace
+        .output
+        .as_deref()
+        .and_then(|name| get_output(action_socket, name))
+        .and_then(|info| OutputDescriptor::from_niri_output(&info).logical_size)
+        .map(|(w, _)| f64::from(w));
+    if has_fullscreen_window(action_socket, workspace_id, output_width) {
+        // Still fullscreen: park without any timer; the next WindowLayoutsChanged on this
+        // workspace (when fullscreen exits) will schedule the trusted reconcile.
+        fullscreen_paused
+            .entry(workspace_id)
+            .or_insert_with(|| (before.cloned(), output_width));
         return None;
     }
     arrange_grid(
@@ -503,7 +568,9 @@ pub async fn main_service() {
     let mut service_state = ServiceState::new(config);
     // grids whose layout changes are waiting to be checked, see PendingReconciles
     let mut pending: PendingReconciles = Vec::new();
-    // views waiting to be scrolled back after an arrangement, see PendingScrollBacks
+    // grids paused while a window is fullscreen (no polling), see FullscreenPaused
+    let mut fullscreen_paused: FullscreenPaused = HashMap::new();
+    // views waiting for resizing columns to commit narrower widths, see PendingScrollBacks
     let mut scroll_backs: PendingScrollBacks = Vec::new();
 
     warn_if_version_mismatch(&mut action_socket);
@@ -530,13 +597,12 @@ pub async fn main_service() {
                     trust_before,
                     &service_state,
                     &mut action_socket,
-                    &mut pending,
+                    &mut fullscreen_paused,
                 ),
             );
         }
 
-        // due scroll-backs fire once niri has had time to settle, and only while neither the
-        // focus nor the arrangement changed in the meantime
+        // Fallback fire for any scroll-back whose resize event didn't already trigger it
         let due: Vec<ScrollBack> = scroll_backs
             .iter()
             .filter(|(at, ..)| *at <= now)
@@ -544,15 +610,7 @@ pub async fn main_service() {
             .collect();
         scroll_backs.retain(|(at, ..)| *at > now);
         for scroll_back in due {
-            if scroll_back_still_valid(&mut action_socket, &scroll_back) {
-                send_action(&mut action_socket, Action::FocusWindow { id: scroll_back.first });
-                send_action(
-                    &mut action_socket,
-                    Action::FocusWindow {
-                        id: scroll_back.focused,
-                    },
-                );
-            }
+            fire_scroll_back_if_valid(&mut action_socket, &scroll_back);
         }
 
         let wake = pending
@@ -585,6 +643,7 @@ pub async fn main_service() {
                 &mut service_state,
                 &mut action_socket,
                 &mut pending,
+                &mut fullscreen_paused,
                 &mut scroll_backs,
             ),
         }

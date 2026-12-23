@@ -63,7 +63,7 @@ pub fn move_to_next_workspace_if_full(socket: &mut Socket, workspace_id: u64, wi
         Action::MoveWindowToWorkspace {
             window_id: Some(window_id),
             reference: WorkspaceReferenceArg::Id(target),
-            focus: true,
+            focus: false,
         },
     );
     println!(
