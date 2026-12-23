@@ -65,7 +65,7 @@ pub fn handle_master_gain_window(
     };
 
     if tiled_windows.len() == 1 {
-        handle_single_window(&config, new_window.id, action_socket);
+        handle_single_window(config, new_window.id, action_socket);
         return;
     }
 
